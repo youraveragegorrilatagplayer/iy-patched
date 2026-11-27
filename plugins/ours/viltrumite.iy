@@ -30,7 +30,9 @@ local cfg = {
     speed = 30,       -- normal WASD speed (under slideSpeed, so normal movement slides)
     boost = 5,        -- Shift multiplier (30 x 5 = 150: fast enough for the flying pose)
     climb = 15,       -- max up/down speed without Shift (Space/Ctrl, or W while looking up/down)
-    accel = 4,        -- how quickly you reach target velocity (higher = snappier)
+    accel = 4,        -- how quickly you speed up toward target velocity (higher = snappier)
+    decel = 1.3,      -- how quickly you slow down (lower = longer glide out of fast flight)
+    fovBoost = 30,    -- extra camera FOV at full boost speed (client-side only; 0 = off)
     turn = 8,         -- how quickly your body turns to face the flight direction
     bankMax = 0.8,    -- max roll into turns (radians)
     bankAmount = 0.35,
@@ -45,6 +47,7 @@ local cfg = {
 local mode = "hover"  -- "hover", "slide" or "fly"
 local flyLean = 0     -- smoothed A/D lean during fast flight (-1 left .. 1 right)
 local braking = false -- true while slowing down after fast flight (leans you back)
+local baseFov = nil   -- your camera FOV before flying, restored when you land
 
 local flying = false
 local conns = {}
@@ -201,6 +204,19 @@ local function stopFlying()
     disconnectAll()
     if track then pcall(function() track:Stop(0.2) end) track = nil end
     if hoverTrack then pcall(function() hoverTrack:Stop(0.2) end) hoverTrack = nil end
+    if baseFov then
+        local cam, fov = workspace.CurrentCamera, baseFov
+        baseFov = nil
+        -- ease the FOV back instead of snapping
+        task.spawn(function()
+            for _ = 1, 20 do
+                if baseFov then return end   -- started flying again
+                cam.FieldOfView = cam.FieldOfView + (fov - cam.FieldOfView) * 0.3
+                RunService.RenderStepped:Wait()
+            end
+            if not baseFov then cam.FieldOfView = fov end
+        end)
+    end
     if antiGrav then antiGrav:Destroy() antiGrav = nil end
     if attach then attach:Destroy() attach = nil end
     local _, hum, root = parts()
@@ -265,6 +281,17 @@ local function startFlying(choice)
     end)
 
     conns[#conns + 1] = lp.CharacterRemoving:Connect(function() stopFlying() end)
+
+    -- speed FOV: widen the camera with speed above cruise, up to +fovBoost at full boost
+    baseFov = workspace.CurrentCamera.FieldOfView
+    conns[#conns + 1] = RunService.RenderStepped:Connect(function(dt)
+        if not baseFov or cfg.fovBoost <= 0 then return end
+        local cam = workspace.CurrentCamera
+        local top = math.max(cfg.speed * cfg.boost, cfg.speed + 1)
+        local frac = math.clamp((root.AssemblyLinearVelocity.Magnitude - cfg.speed) / (top - cfg.speed), 0, 1)
+        local want = math.clamp(baseFov + cfg.fovBoost * frac, 1, 120)
+        cam.FieldOfView = cam.FieldOfView + (want - cam.FieldOfView) * math.min(1, dt * 4)
+    end)
     conns[#conns + 1] = RunService.Heartbeat:Connect(function(dt)
         if not root.Parent then stopFlying() return end
         antiGrav.Force = Vector3.new(0, root.AssemblyMass * workspace.Gravity, 0)
@@ -280,7 +307,9 @@ local function startFlying(choice)
             target = Vector3.new(target.X, math.clamp(target.Y, -cfg.climb, cfg.climb), target.Z)
         end
         local v = root.AssemblyLinearVelocity
-        v = v:Lerp(target, math.min(1, dt * cfg.accel))
+        -- speed up quickly, but slow down gently so you glide out of fast flight
+        local rate = (target.Magnitude < v.Magnitude) and cfg.decel or cfg.accel
+        v = v:Lerp(target, math.min(1, dt * rate))
         root.AssemblyLinearVelocity = v
         root.AssemblyAngularVelocity = Vector3.zero
 
@@ -421,6 +450,15 @@ return {
                 notify("Viltrumite Flight", cfg.slideSpeed > 0
                     and ("Slide below %d studs/s, fly above it"):format(cfg.slideSpeed)
                     or "Sliding off: always flying pose when moving")
+            end,
+        },
+        vilfov = {
+            ListName = "vilfov [extra]",
+            Description = "Extra camera FOV at full boost speed (default 30, 0 = off). Client-side only.",
+            Aliases = {},
+            Function = function(args, speaker)
+                cfg.fovBoost = math.max(0, tonumber(args[1]) or 30)
+                notify("Viltrumite Flight", cfg.fovBoost > 0 and ("Speed FOV: up to +" .. cfg.fovBoost) or "Speed FOV off")
             end,
         },
         vilspeed = {
