@@ -294,9 +294,12 @@ local function startFlying(choice)
             mode = (speed > cfg.slideSpeed + 5) and "fly" or "slide"
         end
 
-        -- bank: how fast the heading is swinging left/right (used by slide and fly)
+        -- Fast flight aims where the camera looks (climbs and dives included).
+        local camLook = workspace.CurrentCamera.CFrame.LookVector
+
+        -- bank: how fast the heading (the camera, in fast flight) is swinging left/right
         if mode ~= "hover" then
-            local dir = v.Unit
+            local dir = (mode == "fly") and camLook or v.Unit
             if lastDir then
                 local turnRate = lastDir:Cross(dir).Y / math.max(dt, 1e-3)
                 bank = bank + (math.clamp(-turnRate * cfg.bankAmount, -cfg.bankMax, cfg.bankMax) - bank) * math.min(1, dt * 5)
@@ -308,10 +311,11 @@ local function startFlying(choice)
 
         local goal
         if mode == "fly" then
-            local dir = v.Unit
-            local up = (math.abs(dir.Y) > 0.99) and workspace.CurrentCamera.CFrame.LookVector or Vector3.yAxis
+            local dir = camLook
+            -- straight up/down: use the camera's up vector so the aim stays well-defined
+            local up = (math.abs(dir.Y) > 0.99) and workspace.CurrentCamera.CFrame.UpVector or Vector3.yAxis
             local aim = CFrame.lookAt(pos, pos + dir, up)
-            -- slight extra lean toward A/D (relative to the way you're flying), eased in/out
+            -- slight extra lean toward A/D (relative to where you're facing), eased in/out
             local side = math.clamp(input:Dot(aim.RightVector), -1, 1)   -- + right (D), - left (A)
             flyLean = flyLean + (side - flyLean) * math.min(1, dt * 5)
             local lean = flyLean * math.rad(cfg.flyLean)
