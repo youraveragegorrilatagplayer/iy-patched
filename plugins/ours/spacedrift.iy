@@ -21,6 +21,7 @@ local charConns, globalConns = {}, {}
 local drifting = false
 local antiGrav, attach
 local fallStartY, jumped = nil, false
+local airborne, driftStarted = false, 0
 
 local function disconnectAll(list)
     for _, c in ipairs(list) do c:Disconnect() end
@@ -57,6 +58,7 @@ local function startDrift()
     local char, hum, root = parts()
     if drifting or not (hum and root) or hum.SeatPart or hum.Health <= 0 then return end
     drifting = true
+    airborne, driftStarted = false, os.clock()
     hum.PlatformStand = true   -- limp: the Humanoid stops holding you upright
 
     -- cancel most of gravity so you float down slowly, like in space
@@ -76,13 +78,28 @@ local function startDrift()
     root.AssemblyAngularVelocity = root.AssemblyAngularVelocity + Vector3.new(r(), r(), r())
 end
 
-local function groundBelow(char, root)
+-- True only when some body part is actually touching the ground: for each body part,
+-- cast straight down from its center by exactly how far its (tumbling, rotated) box
+-- reaches below that center, plus a tiny tolerance. Only solid, ground-like surfaces
+-- count (not walls or steep slopes), so brushing a wall mid-air doesn't end the drift.
+local CONTACT = 0.15
+local function touchingGround(char)
     local params = RaycastParams.new()
     params.FilterType = Enum.RaycastFilterType.Exclude
     params.FilterDescendantsInstances = { char }
-    -- the body tumbles, so check straight down in world space, a bit past the legs
-    local hit = workspace:Raycast(root.Position, Vector3.new(0, -4, 0), params)
-    return hit ~= nil
+    for _, p in ipairs(char:GetChildren()) do
+        if p:IsA("BasePart") and p.Name ~= "HumanoidRootPart" then
+            local cf, s = p.CFrame, p.Size
+            local below = math.abs(cf.RightVector.Y) * s.X / 2
+                + math.abs(cf.UpVector.Y) * s.Y / 2
+                + math.abs(cf.LookVector.Y) * s.Z / 2
+            local hit = workspace:Raycast(p.Position, Vector3.new(0, -(below + CONTACT), 0), params)
+            if hit and hit.Instance.CanCollide and hit.Normal.Y > 0.5 then
+                return true
+            end
+        end
+    end
+    return false
 end
 
 local function bindCharacter(char)
@@ -115,8 +132,17 @@ local function bindCharacter(char)
             if antiGrav then
                 antiGrav.Force = Vector3.new(0, root.AssemblyMass * workspace.Gravity * (1 - cfg.gravity), 0)
             end
-            -- land when ground is right below and we're not still going up
-            if root.AssemblyLinearVelocity.Y <= 1 and groundBelow(char, root) then
+            -- End exactly when a body part touches the ground. "armed" makes sure we've
+            -- actually been in the air first, so a trip that starts on the ground doesn't
+            -- end on the very first frame.
+            local touching = touchingGround(char)
+            if not touching then
+                airborne = true
+            elseif airborne then
+                stopDrift(true)
+                fallStartY, jumped = nil, false
+            elseif os.clock() - driftStarted > 0.5 then
+                -- tripped on flat ground and never left it: just get back up
                 stopDrift(true)
                 fallStartY, jumped = nil, false
             end
