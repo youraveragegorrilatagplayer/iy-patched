@@ -1,0 +1,246 @@
+-- Viltrumite Flight: fly head-first, body horizontal and pointed where you're going,
+-- banking into turns, with a flying animation. Hover upright when you stop.
+--
+--   viltrumite [animId | slot]   start flying (alias vilfly). Default animation: 113723687671765.
+--                             A slot name (swim, fall, idle, walk, run, jump, climb) uses that
+--                             animation from your equipped animation pack instead.
+--   unviltrumite / unvilfly   stop flying
+--   vilspeed [speed] [boost]  cruise speed (default 80) and boost multiplier (default 4)
+--
+-- Controls while flying:
+--   W/A/S/D   fly relative to the camera (W goes where the camera looks, up/down included)
+--   Space     up          LeftControl   down          LeftShift   boost
+--
+-- Everything here is on your own character (its rotation, velocity and animation), so it
+-- replicates and other players see you fly.
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local lp = Players.LocalPlayer
+
+local DEFAULT_ANIM = "113723687671765"
+local cfg = {
+    speed = 80,
+    boost = 4,
+    accel = 4,        -- how quickly you reach target velocity (higher = snappier)
+    turn = 8,         -- how quickly your body turns to face the flight direction
+    bankMax = 0.8,    -- max roll into turns (radians)
+    bankAmount = 0.35,
+    moveThreshold = 6 -- below this speed you hover upright instead of flying flat
+}
+
+local flying = false
+local conns = {}
+local track, attach, antiGrav
+local lastDir, bank = nil, 0
+local animSource = "none"
+
+local function disconnectAll()
+    for _, c in ipairs(conns) do c:Disconnect() end
+    table.clear(conns)
+end
+
+local function parts()
+    local char = lp.Character
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    local root = char and char:FindFirstChild("HumanoidRootPart")
+    return char, hum, root
+end
+
+local function toAssetId(id)
+    id = tostring(id)
+    if id:match("^%d+$") then return "rbxassetid://" .. id end
+    return id
+end
+
+-- Load an animation and wait until it has actually loaded (Length > 0).
+-- Returns nil if Roblox refused it (no permission / wrong rig / doesn't exist).
+local function tryLoad(animator, id)
+    if not id or id == "" then return nil end
+    local a = Instance.new("Animation")
+    a.AnimationId = toAssetId(id)
+    local ok, t = pcall(function() return animator:LoadAnimation(a) end)
+    if not ok or not t then return nil end
+    local started = os.clock()
+    while t.Length == 0 and os.clock() - started < 3 do task.wait() end
+    if t.Length == 0 then
+        pcall(function() t:Destroy() end)
+        return nil
+    end
+    return t
+end
+
+-- Animation ID for a slot of your equipped animation pack, from the Animate script.
+local function packAnim(char, slot)
+    local animate = char:FindFirstChild("Animate")
+    local folder = animate and animate:FindFirstChild(slot)
+    local anim = folder and folder:FindFirstChildWhichIsA("Animation", true)
+    return anim and anim.AnimationId
+end
+
+local SLOTS = { swim = true, fall = true, idle = true, walk = true, run = true, jump = true, climb = true, swimidle = true }
+
+local function loadFlightAnim(char, hum, choice)
+    local animator = hum:FindFirstChildOfClass("Animator")
+    if not animator then return nil, "no Animator" end
+    local attempts = {}
+    if choice and SLOTS[choice:lower()] then
+        attempts[#attempts + 1] = { packAnim(char, choice:lower()), "your pack's " .. choice:lower() .. " animation" }
+    else
+        attempts[#attempts + 1] = { choice or DEFAULT_ANIM, "animation " .. tostring(choice or DEFAULT_ANIM) }
+    end
+    attempts[#attempts + 1] = { packAnim(char, "swim"), "your pack's swim animation (fallback)" }
+    -- Roblox's own default swim animations (R15 / R6)
+    attempts[#attempts + 1] = { (hum.RigType == Enum.HumanoidRigType.R15) and "507784897" or "180426354", "Roblox default swim (fallback)" }
+    for _, a in ipairs(attempts) do
+        local t = tryLoad(animator, a[1])
+        if t then return t, a[2] end
+    end
+    return nil, "no animation could be loaded"
+end
+
+local function moveInput()
+    if UserInputService:GetFocusedTextBox() then return Vector3.zero, false end
+    local camCF = workspace.CurrentCamera.CFrame
+    local d = Vector3.zero
+    if UserInputService:IsKeyDown(Enum.KeyCode.W) then d = d + camCF.LookVector end
+    if UserInputService:IsKeyDown(Enum.KeyCode.S) then d = d - camCF.LookVector end
+    if UserInputService:IsKeyDown(Enum.KeyCode.D) then d = d + camCF.RightVector end
+    if UserInputService:IsKeyDown(Enum.KeyCode.A) then d = d - camCF.RightVector end
+    if UserInputService:IsKeyDown(Enum.KeyCode.Space) then d = d + Vector3.yAxis end
+    if UserInputService:IsKeyDown(Enum.KeyCode.LeftControl) then d = d - Vector3.yAxis end
+    local boosting = UserInputService:IsKeyDown(Enum.KeyCode.LeftShift)
+    return (d.Magnitude > 0) and d.Unit or d, boosting
+end
+
+local function stopFlying()
+    if not flying then return end
+    flying = false
+    disconnectAll()
+    if track then pcall(function() track:Stop(0.2) end) track = nil end
+    if antiGrav then antiGrav:Destroy() antiGrav = nil end
+    if attach then attach:Destroy() attach = nil end
+    local _, hum, root = parts()
+    if root then
+        local look = Vector3.new(root.CFrame.LookVector.X, 0, root.CFrame.LookVector.Z)
+        if look.Magnitude < 0.01 then look = Vector3.new(0, 0, -1) end
+        root.AssemblyAngularVelocity = Vector3.zero
+        root.CFrame = CFrame.lookAt(root.Position, root.Position + look.Unit)
+    end
+    if hum then
+        hum.PlatformStand = false
+        pcall(function() hum:ChangeState(Enum.HumanoidStateType.GettingUp) end)
+    end
+end
+
+local function startFlying(choice)
+    stopFlying()
+    local char, hum, root = parts()
+    if not (char and hum and root) then notify("Viltrumite Flight", "No character") return end
+    if hum.SeatPart then notify("Viltrumite Flight", "Get out of the seat first") return end
+
+    flying = true
+    hum.PlatformStand = true
+    attach = Instance.new("Attachment")
+    attach.Name = "ViltrumiteAttachment"
+    attach.Parent = root
+    antiGrav = Instance.new("VectorForce")
+    antiGrav.Name = "ViltrumiteForce"
+    antiGrav.Attachment0 = attach
+    antiGrav.RelativeTo = Enum.ActuatorRelativeTo.World
+    antiGrav.ApplyAtCenterOfMass = true
+    antiGrav.Force = Vector3.new(0, root.AssemblyMass * workspace.Gravity, 0)
+    antiGrav.Parent = root
+    lastDir, bank = nil, 0
+
+    -- load the animation in the background so takeoff isn't delayed
+    task.spawn(function()
+        local t, source = loadFlightAnim(char, hum, choice)
+        animSource = source
+        if not flying or lp.Character ~= char then if t then t:Destroy() end return end
+        if t then
+            track = t
+            track.Priority = Enum.AnimationPriority.Action4
+            track.Looped = true
+            track:Play(0.2)
+            notify("Viltrumite Flight", "Flying. Animation: " .. source)
+        else
+            notify("Viltrumite Flight", "Flying, but " .. source)
+        end
+    end)
+
+    conns[#conns + 1] = lp.CharacterRemoving:Connect(function() stopFlying() end)
+    conns[#conns + 1] = RunService.Heartbeat:Connect(function(dt)
+        if not root.Parent then stopFlying() return end
+        antiGrav.Force = Vector3.new(0, root.AssemblyMass * workspace.Gravity, 0)
+
+        -- velocity: ease toward where you're steering
+        local input, boosting = moveInput()
+        local target = input * cfg.speed * (boosting and cfg.boost or 1)
+        local v = root.AssemblyLinearVelocity
+        v = v:Lerp(target, math.min(1, dt * cfg.accel))
+        root.AssemblyLinearVelocity = v
+        root.AssemblyAngularVelocity = Vector3.zero
+
+        -- body: head-first along the flight path while moving, upright while hovering
+        local pos = root.Position
+        local goal
+        if v.Magnitude > cfg.moveThreshold then
+            local dir = v.Unit
+            -- bank into turns: how fast the heading is swinging left/right
+            if lastDir then
+                local turnRate = lastDir:Cross(dir).Y / math.max(dt, 1e-3)
+                bank = bank + (math.clamp(-turnRate * cfg.bankAmount, -cfg.bankMax, cfg.bankMax) - bank) * math.min(1, dt * 5)
+            end
+            lastDir = dir
+            local up = (math.abs(dir.Y) > 0.99) and workspace.CurrentCamera.CFrame.LookVector or Vector3.yAxis
+            -- lookAt(dir) then pitch -90: the body's long axis points along dir, face down
+            goal = CFrame.lookAt(pos, pos + dir, up) * CFrame.Angles(-math.pi / 2, 0, 0) * CFrame.Angles(0, bank, 0)
+            if track and not track.IsPlaying then track:Play(0.2) end
+        else
+            lastDir, bank = nil, 0
+            local look = workspace.CurrentCamera.CFrame.LookVector
+            local flat = Vector3.new(look.X, 0, look.Z)
+            if flat.Magnitude < 0.01 then flat = Vector3.new(0, 0, -1) end
+            goal = CFrame.lookAt(pos, pos + flat.Unit)
+            if track and track.IsPlaying then track:Stop(0.3) end
+        end
+        -- turn smoothly toward the goal orientation, keeping the current position exactly
+        local rot = root.CFrame.Rotation:Lerp(goal.Rotation, math.min(1, dt * cfg.turn))
+        root.CFrame = CFrame.new(pos) * rot
+    end)
+end
+
+return {
+    PluginName = "Viltrumite Flight",
+    PluginDescription = "Fly head-first with a flying animation, banking into turns",
+    Commands = {
+        viltrumite = {
+            ListName = "viltrumite / vilfly [animId | slot]",
+            Description = "Fly: WASD (camera-relative), Space up, Ctrl down, Shift boost. Body points where you fly. Default anim 113723687671765.",
+            Aliases = { "vilfly" },
+            Function = function(args, speaker)
+                startFlying(args[1])
+            end,
+        },
+        unviltrumite = {
+            ListName = "unviltrumite / unvilfly",
+            Description = "Stop flying",
+            Aliases = { "unvilfly" },
+            Function = function(args, speaker)
+                stopFlying()
+                notify("Viltrumite Flight", "Landed")
+            end,
+        },
+        vilspeed = {
+            ListName = "vilspeed [speed] [boost]",
+            Description = "Cruise speed (default 80) and Shift boost multiplier (default 4)",
+            Aliases = {},
+            Function = function(args, speaker)
+                cfg.speed = tonumber(args[1]) or cfg.speed
+                cfg.boost = tonumber(args[2]) or cfg.boost
+                notify("Viltrumite Flight", ("Speed %d, boost x%s"):format(cfg.speed, tostring(cfg.boost)))
+            end,
+        },
+    },
+}

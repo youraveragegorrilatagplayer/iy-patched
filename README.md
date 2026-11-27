@@ -47,6 +47,7 @@ you), so the motion replicates. Parts they *create* are client-only.
 | `forcefield.iy` | `ff [radius] [strength]`, `unff`, `ffbubble` | Shoves loose objects away when they get close |
 | `buildwall.iy` | `bw [height] [thickness]`, `unbw`, `undowall`, `clearwalls`, `wallpush [strength]` | Draw walls on the ground F3X-style (client-only, but solid for you and anything you simulate) |
 | `spacedrift.iy` | `sd [rise] [spin] [axes]`, `unsd`, `WASD` to steer, `G` to drop | The moment you leave the ground without jumping (or trip), you go limp, float up a few studs and hover tumbling in zero-g on 2 or 3 axes. WASD pushes you around (camera-relative); `G` drops you; the drift ends exactly when a body part touches the ground |
+| `viltrumite.iy` | `viltrumite`/`vilfly [animId or slot]`, `unvilfly`, `vilspeed [speed] [boost]` | Head-first flight that points your body along your flight path and banks into turns, playing a flying animation (tries the given ID, then your equipped pack's swim, then Roblox's default). WASD camera-relative, Space/Ctrl up/down, Shift boost; hovers upright when you stop |
 | `telekinesis.iy` | `tk [launchspeed]`, `untk` | Click loose parts to float up to 8 in a half circle above your head; click anywhere to fire the oldest one there. `E` fires at the cursor, `X` drops all |
 
 ## Community plugins (`plugins/community`)
