@@ -1,27 +1,33 @@
--- Space Drift: fall off a ledge (or trip) and you tumble through the air like you're in
--- space: limp, spinning slowly, most of gravity cancelled, keeping your momentum. You
--- land back on your feet when you reach the ground. Jumping doesn't trigger it.
+-- Space Drift: the moment you leave the ground without jumping (walk off a ledge, slip,
+-- trip), you go limp, float up a few studs and hang there tumbling in zero gravity like
+-- you're in space. Press G to drop: gravity comes back and you tumble down until a body
+-- part actually touches the ground, then you get back on your feet.
 --
---   sd [gravity%] [spin]   turn it on (default 15% gravity, spin 3)
---   unsd                   turn it off
+--   sd [rise] [spin]   turn it on (default: rise 4 studs, spin 3)
+--   unsd               turn it off
+--   G (while floating) drop back down
 --
--- Your own character's physics replicate, so other players see you drift and tumble.
+-- Your own character's physics replicate, so other players see you float and tumble.
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
 local lp = Players.LocalPlayer
 
 local cfg = {
-    gravity = 0.15,      -- fraction of normal gravity while drifting
-    spin = 3,            -- max tumble speed (radians/s per axis)
-    triggerDrop = 4,     -- studs you must fall (without jumping) before drifting starts
+    rise = 4,             -- studs to float up after leaving the ground
+    spin = 3,             -- max tumble speed (radians/s per axis)
+    dropKey = Enum.KeyCode.G,
+    coastDamping = 0.995, -- per frame; sideways momentum slowly dies out while hovering
+    cooldown = 0.4,       -- seconds after landing before it can trigger again
 }
 
 local enabled = false
 local charConns, globalConns = {}, {}
-local drifting = false
+local phase = nil         -- nil (not drifting), "hover", or "drop"
 local antiGrav, attach
-local fallStartY, jumped = nil, false
-local airborne, driftStarted = false, 0
+local hoverY = 0
+local jumped = false
+local lastLanding = 0
 
 local function disconnectAll(list)
     for _, c in ipairs(list) do c:Disconnect() end
@@ -35,53 +41,70 @@ local function parts()
     return char, hum, root
 end
 
-local function stopDrift(landed)
-    if not drifting then return end
-    drifting = false
-    if antiGrav then antiGrav:Destroy() antiGrav = nil end
-    if attach then attach:Destroy() attach = nil end
-    local char, hum, root = parts()
+local function setZeroG(on, root)
+    if on then
+        if not attach then
+            attach = Instance.new("Attachment")
+            attach.Name = "SpaceDriftAttachment"
+            attach.Parent = root
+        end
+        if not antiGrav then
+            antiGrav = Instance.new("VectorForce")
+            antiGrav.Name = "SpaceDriftForce"
+            antiGrav.Attachment0 = attach
+            antiGrav.RelativeTo = Enum.ActuatorRelativeTo.World
+            antiGrav.ApplyAtCenterOfMass = true
+            antiGrav.Parent = root
+        end
+        antiGrav.Force = Vector3.new(0, root.AssemblyMass * workspace.Gravity, 0)
+    else
+        if antiGrav then antiGrav:Destroy() antiGrav = nil end
+        if attach then attach:Destroy() attach = nil end
+    end
+end
+
+local function endDrift(landed)
+    if not phase then return end
+    phase = nil
+    setZeroG(false)
+    local _, hum, root = parts()
     if hum then hum.PlatformStand = false end
     if root and landed then
-        -- stand back up, facing the way you were drifting
+        -- turn upright where you are (no teleport up, so it can't re-trigger itself)
         local v = root.AssemblyLinearVelocity
         local flat = Vector3.new(v.X, 0, v.Z)
-        local look = flat.Magnitude > 1 and flat.Unit or Vector3.new(root.CFrame.LookVector.X, 0, root.CFrame.LookVector.Z)
+        local look = flat.Magnitude > 1 and flat or Vector3.new(root.CFrame.LookVector.X, 0, root.CFrame.LookVector.Z)
         if look.Magnitude < 0.01 then look = Vector3.new(0, 0, -1) end
         root.AssemblyAngularVelocity = Vector3.zero
-        root.CFrame = CFrame.lookAt(root.Position + Vector3.new(0, 1, 0), root.Position + Vector3.new(0, 1, 0) + look.Unit)
+        root.CFrame = CFrame.lookAt(root.Position, root.Position + look.Unit)
     end
     if hum then pcall(function() hum:ChangeState(Enum.HumanoidStateType.GettingUp) end) end
+    lastLanding = os.clock()
+    jumped = false
 end
 
 local function startDrift()
-    local char, hum, root = parts()
-    if drifting or not (hum and root) or hum.SeatPart or hum.Health <= 0 then return end
-    drifting = true
-    airborne, driftStarted = false, os.clock()
-    hum.PlatformStand = true   -- limp: the Humanoid stops holding you upright
-
-    -- cancel most of gravity so you float down slowly, like in space
-    attach = Instance.new("Attachment")
-    attach.Name = "SpaceDriftAttachment"
-    attach.Parent = root
-    antiGrav = Instance.new("VectorForce")
-    antiGrav.Name = "SpaceDriftForce"
-    antiGrav.Attachment0 = attach
-    antiGrav.RelativeTo = Enum.ActuatorRelativeTo.World
-    antiGrav.ApplyAtCenterOfMass = true
-    antiGrav.Force = Vector3.new(0, root.AssemblyMass * workspace.Gravity * (1 - cfg.gravity), 0)
-    antiGrav.Parent = root
-
-    -- start a slow random tumble; keep whatever momentum you had
+    local _, hum, root = parts()
+    if phase or not (hum and root) or hum.SeatPart or hum.Health <= 0 then return end
+    if os.clock() - lastLanding < cfg.cooldown then return end
+    phase = "hover"
+    hum.PlatformStand = true          -- limp: the Humanoid stops holding you upright
+    hoverY = root.Position.Y + cfg.rise
+    setZeroG(true, root)
     local function r() return (math.random() * 2 - 1) * cfg.spin end
     root.AssemblyAngularVelocity = root.AssemblyAngularVelocity + Vector3.new(r(), r(), r())
+end
+
+local function drop()
+    if phase ~= "hover" then return end
+    phase = "drop"
+    setZeroG(false)                   -- normal gravity back; keep tumbling until contact
 end
 
 -- True only when some body part is actually touching the ground: for each body part,
 -- cast straight down from its center by exactly how far its (tumbling, rotated) box
 -- reaches below that center, plus a tiny tolerance. Only solid, ground-like surfaces
--- count (not walls or steep slopes), so brushing a wall mid-air doesn't end the drift.
+-- count (not walls or steep slopes).
 local CONTACT = 0.15
 local function touchingGround(char)
     local params = RaycastParams.new()
@@ -104,51 +127,43 @@ end
 
 local function bindCharacter(char)
     disconnectAll(charConns)
-    drifting = false
+    phase = nil
     antiGrav, attach = nil, nil
-    fallStartY, jumped = nil, false
+    jumped = false
     local hum = char:WaitForChild("Humanoid", 10)
     local root = char:WaitForChild("HumanoidRootPart", 10)
     if not (hum and root) then return end
 
     charConns[#charConns + 1] = hum.StateChanged:Connect(function(_, new)
+        if not enabled then return end
         if new == Enum.HumanoidStateType.Jumping then
             jumped = true
         elseif new == Enum.HumanoidStateType.Freefall then
-            fallStartY = root.Position.Y
+            -- left the ground: drift right away, unless it was a jump
+            if not jumped then startDrift() end
         elseif new == Enum.HumanoidStateType.FallingDown or new == Enum.HumanoidStateType.Ragdoll then
-            if enabled and not hum.SeatPart then startDrift() end   -- tripped
+            startDrift()                                  -- tripped
         elseif new == Enum.HumanoidStateType.Landed or new == Enum.HumanoidStateType.Running then
-            if not drifting then fallStartY, jumped = nil, false end
+            if not phase then jumped = false end
         elseif new == Enum.HumanoidStateType.Dead then
-            stopDrift(false)
+            endDrift(false)
         end
     end)
 
     charConns[#charConns + 1] = RunService.Heartbeat:Connect(function()
-        if not enabled then return end
-        if drifting then
-            -- keep gravity cancel right if mass changed (tools, accessories)
+        if not enabled or not phase then return end
+        if phase == "hover" then
             if antiGrav then
-                antiGrav.Force = Vector3.new(0, root.AssemblyMass * workspace.Gravity * (1 - cfg.gravity), 0)
+                antiGrav.Force = Vector3.new(0, root.AssemblyMass * workspace.Gravity, 0)
             end
-            -- End exactly when a body part touches the ground. "armed" makes sure we've
-            -- actually been in the air first, so a trip that starts on the ground doesn't
-            -- end on the very first frame.
-            local touching = touchingGround(char)
-            if not touching then
-                airborne = true
-            elseif airborne then
-                stopDrift(true)
-                fallStartY, jumped = nil, false
-            elseif os.clock() - driftStarted > 0.5 then
-                -- tripped on flat ground and never left it: just get back up
-                stopDrift(true)
-                fallStartY, jumped = nil, false
-            end
-        elseif fallStartY and not jumped and hum:GetState() == Enum.HumanoidStateType.Freefall then
-            -- walked off a ledge: start drifting once we've actually dropped a bit
-            if fallStartY - root.Position.Y >= cfg.triggerDrop then startDrift() end
+            -- ease up to the hover height, then stay there; sideways drift slowly dies out
+            local v = root.AssemblyLinearVelocity
+            local dy = hoverY - root.Position.Y
+            local vy = math.clamp(dy * 3, -12, 12)
+            root.AssemblyLinearVelocity = Vector3.new(v.X * cfg.coastDamping, vy, v.Z * cfg.coastDamping)
+        elseif phase == "drop" then
+            -- end exactly when a body part touches the ground
+            if touchingGround(char) then endDrift(true) end
         end
     end)
 end
@@ -157,35 +172,38 @@ local function enable()
     enabled = true
     disconnectAll(globalConns)
     globalConns[#globalConns + 1] = lp.CharacterAdded:Connect(bindCharacter)
+    globalConns[#globalConns + 1] = UserInputService.InputBegan:Connect(function(input, gp)
+        if not gp and input.KeyCode == cfg.dropKey then drop() end
+    end)
     if lp.Character then task.spawn(bindCharacter, lp.Character) end
 end
 
 local function disable()
     enabled = false
-    stopDrift(false)
+    endDrift(false)
     disconnectAll(charConns)
     disconnectAll(globalConns)
 end
 
 return {
     PluginName = "Space Drift",
-    PluginDescription = "Fall off a ledge and tumble through the air like you're in space",
+    PluginDescription = "Leave the ground without jumping and you float up and hover, tumbling in zero gravity; G to drop",
     Commands = {
         spacedrift = {
-            ListName = "spacedrift / sd [gravity%] [spin]",
-            Description = "When you fall (not jump) or trip, you go limp and tumble with low gravity, then land on your feet",
+            ListName = "spacedrift / sd [rise] [spin]",
+            Description = "The moment you leave the ground (not jumping) you float up and hover tumbling in zero-g. G drops you; you land on your feet.",
             Aliases = { "sd" },
             Function = function(args, speaker)
-                local g = tonumber(args[1])
-                if g then cfg.gravity = math.clamp(g / 100, 0, 1) end
+                cfg.rise = tonumber(args[1]) or cfg.rise
                 cfg.spin = tonumber(args[2]) or cfg.spin
                 enable()
-                notify("Space Drift", ("On: %d%% gravity, spin %s. Walk off a ledge."):format(cfg.gravity * 100, tostring(cfg.spin)))
+                notify("Space Drift", ("On: float up %s studs, spin %s. Press %s to drop.")
+                    :format(tostring(cfg.rise), tostring(cfg.spin), cfg.dropKey.Name))
             end,
         },
         unspacedrift = {
             ListName = "unspacedrift / unsd",
-            Description = "Turns space drift off",
+            Description = "Turns space drift off (drops you if you're floating)",
             Aliases = { "unsd" },
             Function = function(args, speaker)
                 disable()
