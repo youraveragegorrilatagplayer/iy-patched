@@ -39,9 +39,12 @@ local cfg = {
     slideLean = 15,    -- degrees you lean (forward/back/sideways) at full slide speed
     flyLean = 10,      -- degrees of extra roll toward A/D during fast flight (W held)
     fastSlideLean = 35, -- degrees of lean at full boost when boosting with A/S/D but no W
+    brakeLeanMax = 40,  -- degrees of backward lean right after dropping out of full-speed flight
+    brakeLeanMin = 20,  -- ...easing to this as you slow to cruise speed, then you straighten out
 }
 local mode = "hover"  -- "hover", "slide" or "fly"
 local flyLean = 0     -- smoothed A/D lean during fast flight (-1 left .. 1 right)
+local braking = false -- true while slowing down after fast flight (leans you back)
 
 local flying = false
 local conns = {}
@@ -231,7 +234,7 @@ local function startFlying(choice)
     antiGrav.ApplyAtCenterOfMass = true
     antiGrav.Force = Vector3.new(0, root.AssemblyMass * workspace.Gravity, 0)
     antiGrav.Parent = root
-    lastDir, bank, mode, flyLean = nil, 0, "hover", 0
+    lastDir, bank, mode, flyLean, braking = nil, 0, "hover", 0, false
 
     headFirst = false
     -- load the animations in the background so takeoff isn't delayed
@@ -290,6 +293,7 @@ local function startFlying(choice)
         -- The flying pose is only for going fast FORWARD (W held). Fast A/S/D without W
         -- keeps the arms-down slide pose, just leaning harder.
         local wHeld = not UserInputService:GetFocusedTextBox() and UserInputService:IsKeyDown(Enum.KeyCode.W)
+        local prevMode = mode
         if speed < cfg.moveThreshold then
             mode = "hover"
         elseif mode == "fly" then
@@ -297,6 +301,9 @@ local function startFlying(choice)
         else
             mode = (speed > cfg.slideSpeed + 5 and wHeld) and "fly" or "slide"
         end
+        -- Braking: dropping out of fast flight leans you back until you're down to cruise speed.
+        if prevMode == "fly" and mode ~= "fly" then braking = true end
+        if mode == "fly" or speed <= cfg.speed + 3 then braking = false end
 
         -- Fast flight aims where the camera looks (climbs and dives included).
         local camLook = workspace.CurrentCamera.CFrame.LookVector
@@ -358,6 +365,13 @@ local function startFlying(choice)
             end
             local fwd = leanFor(v:Dot(face))     -- + forward, - back
             local side = leanFor(v:Dot(right))   -- + right, - left
+            if braking then
+                -- slowing down from fast flight: lean back, brakeLeanMax at full boost speed
+                -- easing to brakeLeanMin as you reach cruise speed
+                local top = math.max(cfg.speed * cfg.boost, cfg.speed + 1)
+                local frac = math.clamp((speed - cfg.speed) / (top - cfg.speed), 0, 1)
+                fwd = -math.rad(cfg.brakeLeanMin + (cfg.brakeLeanMax - cfg.brakeLeanMin) * frac)
+            end
             -- pitch: negative tips the top forward; roll: negative tips the top to the right
             goal = goal * CFrame.Angles(-fwd, 0, -side)
             if track and track.IsPlaying then track:Stop(0.3) end
