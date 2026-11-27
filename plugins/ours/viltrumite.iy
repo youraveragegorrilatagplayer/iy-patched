@@ -37,7 +37,8 @@ local cfg = {
     moveThreshold = 6, -- below this speed you hover in place
     slideSpeed = 40,   -- below this speed you slide upright with arms down; above it you fly
     slideLean = 15,    -- degrees you lean (forward/back/sideways) at full slide speed
-    flyLean = 10,      -- degrees of extra roll toward A/D during fast flight
+    flyLean = 10,      -- degrees of extra roll toward A/D during fast flight (W held)
+    fastSlideLean = 35, -- degrees of lean at full boost when boosting with A/S/D but no W
 }
 local mode = "hover"  -- "hover", "slide" or "fly"
 local flyLean = 0     -- smoothed A/D lean during fast flight (-1 left .. 1 right)
@@ -286,12 +287,15 @@ local function startFlying(choice)
         --   fly:   full flying pose aimed along the flight path, rolling into turns
         local pos = root.Position
         local speed = v.Magnitude
+        -- The flying pose is only for going fast FORWARD (W held). Fast A/S/D without W
+        -- keeps the arms-down slide pose, just leaning harder.
+        local wHeld = not UserInputService:GetFocusedTextBox() and UserInputService:IsKeyDown(Enum.KeyCode.W)
         if speed < cfg.moveThreshold then
             mode = "hover"
         elseif mode == "fly" then
-            if speed < cfg.slideSpeed - 5 then mode = "slide" end
+            if speed < cfg.slideSpeed - 5 or not wHeld then mode = "slide" end
         else
-            mode = (speed > cfg.slideSpeed + 5) and "fly" or "slide"
+            mode = (speed > cfg.slideSpeed + 5 and wHeld) and "fly" or "slide"
         end
 
         -- Fast flight aims where the camera looks (climbs and dives included).
@@ -340,11 +344,22 @@ local function startFlying(choice)
             face = face.Unit
             local right = Vector3.new(-face.Z, 0, face.X)
             goal = CFrame.lookAt(pos, pos + face)
-            local maxLean = math.rad(cfg.slideLean)
-            local fwd = math.clamp(v:Dot(face) / cfg.slideSpeed, -1, 1)    -- + forward, - back
-            local side = math.clamp(v:Dot(right) / cfg.slideSpeed, -1, 1)  -- + right, - left
+            -- Lean angle for a speed component: up to slideLean at slide speed, then more
+            -- (up to fastSlideLean) as you speed up toward full boost speed.
+            local function leanFor(comp)
+                local a = math.abs(comp)
+                local deg = cfg.slideLean * math.min(a / cfg.slideSpeed, 1)
+                if a > cfg.slideSpeed then
+                    local top = math.max(cfg.speed * cfg.boost, cfg.slideSpeed + 1)
+                    deg = deg + (cfg.fastSlideLean - cfg.slideLean)
+                        * math.clamp((a - cfg.slideSpeed) / (top - cfg.slideSpeed), 0, 1)
+                end
+                return math.rad(deg) * ((comp >= 0) and 1 or -1)
+            end
+            local fwd = leanFor(v:Dot(face))     -- + forward, - back
+            local side = leanFor(v:Dot(right))   -- + right, - left
             -- pitch: negative tips the top forward; roll: negative tips the top to the right
-            goal = goal * CFrame.Angles(-fwd * maxLean, 0, -side * maxLean)
+            goal = goal * CFrame.Angles(-fwd, 0, -side)
             if track and track.IsPlaying then track:Stop(0.3) end
             if hoverTrack and not hoverTrack.IsPlaying then hoverTrack:Play(0.3) end
         end
