@@ -1,0 +1,170 @@
+-- Space Drift: fall off a ledge (or trip) and you tumble through the air like you're in
+-- space: limp, spinning slowly, most of gravity cancelled, keeping your momentum. You
+-- land back on your feet when you reach the ground. Jumping doesn't trigger it.
+--
+--   sd [gravity%] [spin]   turn it on (default 15% gravity, spin 3)
+--   unsd                   turn it off
+--
+-- Your own character's physics replicate, so other players see you drift and tumble.
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local lp = Players.LocalPlayer
+
+local cfg = {
+    gravity = 0.15,      -- fraction of normal gravity while drifting
+    spin = 3,            -- max tumble speed (radians/s per axis)
+    triggerDrop = 4,     -- studs you must fall (without jumping) before drifting starts
+}
+
+local enabled = false
+local charConns, globalConns = {}, {}
+local drifting = false
+local antiGrav, attach
+local fallStartY, jumped = nil, false
+
+local function disconnectAll(list)
+    for _, c in ipairs(list) do c:Disconnect() end
+    table.clear(list)
+end
+
+local function parts()
+    local char = lp.Character
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    local root = char and char:FindFirstChild("HumanoidRootPart")
+    return char, hum, root
+end
+
+local function stopDrift(landed)
+    if not drifting then return end
+    drifting = false
+    if antiGrav then antiGrav:Destroy() antiGrav = nil end
+    if attach then attach:Destroy() attach = nil end
+    local char, hum, root = parts()
+    if hum then hum.PlatformStand = false end
+    if root and landed then
+        -- stand back up, facing the way you were drifting
+        local v = root.AssemblyLinearVelocity
+        local flat = Vector3.new(v.X, 0, v.Z)
+        local look = flat.Magnitude > 1 and flat.Unit or Vector3.new(root.CFrame.LookVector.X, 0, root.CFrame.LookVector.Z)
+        if look.Magnitude < 0.01 then look = Vector3.new(0, 0, -1) end
+        root.AssemblyAngularVelocity = Vector3.zero
+        root.CFrame = CFrame.lookAt(root.Position + Vector3.new(0, 1, 0), root.Position + Vector3.new(0, 1, 0) + look.Unit)
+    end
+    if hum then pcall(function() hum:ChangeState(Enum.HumanoidStateType.GettingUp) end) end
+end
+
+local function startDrift()
+    local char, hum, root = parts()
+    if drifting or not (hum and root) or hum.SeatPart or hum.Health <= 0 then return end
+    drifting = true
+    hum.PlatformStand = true   -- limp: the Humanoid stops holding you upright
+
+    -- cancel most of gravity so you float down slowly, like in space
+    attach = Instance.new("Attachment")
+    attach.Name = "SpaceDriftAttachment"
+    attach.Parent = root
+    antiGrav = Instance.new("VectorForce")
+    antiGrav.Name = "SpaceDriftForce"
+    antiGrav.Attachment0 = attach
+    antiGrav.RelativeTo = Enum.ActuatorRelativeTo.World
+    antiGrav.ApplyAtCenterOfMass = true
+    antiGrav.Force = Vector3.new(0, root.AssemblyMass * workspace.Gravity * (1 - cfg.gravity), 0)
+    antiGrav.Parent = root
+
+    -- start a slow random tumble; keep whatever momentum you had
+    local function r() return (math.random() * 2 - 1) * cfg.spin end
+    root.AssemblyAngularVelocity = root.AssemblyAngularVelocity + Vector3.new(r(), r(), r())
+end
+
+local function groundBelow(char, root)
+    local params = RaycastParams.new()
+    params.FilterType = Enum.RaycastFilterType.Exclude
+    params.FilterDescendantsInstances = { char }
+    -- the body tumbles, so check straight down in world space, a bit past the legs
+    local hit = workspace:Raycast(root.Position, Vector3.new(0, -4, 0), params)
+    return hit ~= nil
+end
+
+local function bindCharacter(char)
+    disconnectAll(charConns)
+    drifting = false
+    antiGrav, attach = nil, nil
+    fallStartY, jumped = nil, false
+    local hum = char:WaitForChild("Humanoid", 10)
+    local root = char:WaitForChild("HumanoidRootPart", 10)
+    if not (hum and root) then return end
+
+    charConns[#charConns + 1] = hum.StateChanged:Connect(function(_, new)
+        if new == Enum.HumanoidStateType.Jumping then
+            jumped = true
+        elseif new == Enum.HumanoidStateType.Freefall then
+            fallStartY = root.Position.Y
+        elseif new == Enum.HumanoidStateType.FallingDown or new == Enum.HumanoidStateType.Ragdoll then
+            if enabled and not hum.SeatPart then startDrift() end   -- tripped
+        elseif new == Enum.HumanoidStateType.Landed or new == Enum.HumanoidStateType.Running then
+            if not drifting then fallStartY, jumped = nil, false end
+        elseif new == Enum.HumanoidStateType.Dead then
+            stopDrift(false)
+        end
+    end)
+
+    charConns[#charConns + 1] = RunService.Heartbeat:Connect(function()
+        if not enabled then return end
+        if drifting then
+            -- keep gravity cancel right if mass changed (tools, accessories)
+            if antiGrav then
+                antiGrav.Force = Vector3.new(0, root.AssemblyMass * workspace.Gravity * (1 - cfg.gravity), 0)
+            end
+            -- land when ground is right below and we're not still going up
+            if root.AssemblyLinearVelocity.Y <= 1 and groundBelow(char, root) then
+                stopDrift(true)
+                fallStartY, jumped = nil, false
+            end
+        elseif fallStartY and not jumped and hum:GetState() == Enum.HumanoidStateType.Freefall then
+            -- walked off a ledge: start drifting once we've actually dropped a bit
+            if fallStartY - root.Position.Y >= cfg.triggerDrop then startDrift() end
+        end
+    end)
+end
+
+local function enable()
+    enabled = true
+    disconnectAll(globalConns)
+    globalConns[#globalConns + 1] = lp.CharacterAdded:Connect(bindCharacter)
+    if lp.Character then task.spawn(bindCharacter, lp.Character) end
+end
+
+local function disable()
+    enabled = false
+    stopDrift(false)
+    disconnectAll(charConns)
+    disconnectAll(globalConns)
+end
+
+return {
+    PluginName = "Space Drift",
+    PluginDescription = "Fall off a ledge and tumble through the air like you're in space",
+    Commands = {
+        spacedrift = {
+            ListName = "spacedrift / sd [gravity%] [spin]",
+            Description = "When you fall (not jump) or trip, you go limp and tumble with low gravity, then land on your feet",
+            Aliases = { "sd" },
+            Function = function(args, speaker)
+                local g = tonumber(args[1])
+                if g then cfg.gravity = math.clamp(g / 100, 0, 1) end
+                cfg.spin = tonumber(args[2]) or cfg.spin
+                enable()
+                notify("Space Drift", ("On: %d%% gravity, spin %s. Walk off a ledge."):format(cfg.gravity * 100, tostring(cfg.spin)))
+            end,
+        },
+        unspacedrift = {
+            ListName = "unspacedrift / unsd",
+            Description = "Turns space drift off",
+            Aliases = { "unsd" },
+            Function = function(args, speaker)
+                disable()
+                notify("Space Drift", "Off")
+            end,
+        },
+    },
+}
