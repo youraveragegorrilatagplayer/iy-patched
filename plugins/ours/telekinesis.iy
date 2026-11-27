@@ -1,0 +1,256 @@
+-- Telekinesis: click loose objects to pull them into a half circle above your head
+-- (up to 8), then click anywhere to fire the oldest one there at high speed.
+--
+--   tk [launchspeed]   turn it on (default 1500 studs/s)
+--   untk               turn it off and drop everything you're holding
+--
+-- While on:
+--   Click a loose part you control   it floats up into the next free slot above your head
+--   Click anywhere else              fire the oldest held object at that spot
+--   E                                fire at the cursor even if you're pointing at a loose part
+--   X                                drop everything
+--
+-- Only moves unanchored parts your client simulates (blue highlight), so others see it.
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local lp = Players.LocalPlayer
+
+local cfg = {
+    slots = 8,            -- max objects held
+    radius = 5,           -- size of the half circle above your head
+    lift = 2,             -- how far above your head the circle is centered
+    back = 1.5,           -- how far behind you it sits
+    stiffness = 14,
+    maxVel = 250,
+    launchSpeed = 1500,
+}
+
+local enabled = false
+local conns = {}
+local slots = {}          -- slots[i] = part or nil
+local order = {}          -- parts in the order they were picked up (oldest first)
+local hoverHL
+local heldHLs = {}
+
+local function simulatedByMe(p)
+    if isnetworkowner then
+        local ok, res = pcall(isnetworkowner, p)
+        if ok then return res end
+    end
+    return p.ReceiveAge == 0
+end
+
+local function isCharacterPart(p)
+    local m = p:FindFirstAncestorOfClass("Model")
+    return m ~= nil and m:FindFirstChildOfClass("Humanoid") ~= nil
+end
+
+local function attachedToMe()
+    local set = {}
+    local char = lp.Character
+    local root = char and char:FindFirstChild("HumanoidRootPart")
+    if root then
+        local ok, connected = pcall(function() return root:GetConnectedParts(true) end)
+        if ok then for _, p in ipairs(connected) do set[p.AssemblyRootPart or p] = true end end
+    end
+    return set
+end
+
+local function isHeld(p)
+    for _, q in ipairs(order) do if q == p then return true end end
+    return false
+end
+
+local function mouseHit()
+    local cam = workspace.CurrentCamera
+    local m = UserInputService:GetMouseLocation()
+    local ray = cam:ViewportPointToRay(m.X, m.Y)
+    local exclude = { lp.Character }
+    for _, p in ipairs(order) do exclude[#exclude + 1] = p end
+    local params = RaycastParams.new()
+    params.FilterType = Enum.RaycastFilterType.Exclude
+    params.FilterDescendantsInstances = exclude
+    local hit = workspace:Raycast(ray.Origin, ray.Direction * 2000, params)
+    local point = hit and hit.Position or (ray.Origin + ray.Direction * 2000)
+    return hit and hit.Instance, point
+end
+
+-- A loose part under the cursor that we're able to pick up.
+local function grabbable(inst)
+    if not inst or not inst:IsA("BasePart") then return nil end
+    local r = inst.AssemblyRootPart or inst
+    if r.Anchored or isCharacterPart(r) or attachedToMe()[r] or isHeld(r) then return nil end
+    return r
+end
+
+local function highlight(hl, part, color)
+    if not part then
+        if hl then hl.Adornee = nil end
+        return hl
+    end
+    if not hl then
+        hl = Instance.new("Highlight")
+        hl.FillTransparency = 0.7
+        hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+        pcall(function() hl.Parent = (gethui and gethui()) or game:GetService("CoreGui") end)
+    end
+    hl.Adornee = part
+    hl.FillColor = color
+    hl.OutlineColor = color
+    return hl
+end
+
+local function removeHeld(p)
+    for i, q in ipairs(order) do
+        if q == p then table.remove(order, i) break end
+    end
+    for i = 1, cfg.slots do
+        if slots[i] == p then slots[i] = nil end
+    end
+    if heldHLs[p] then heldHLs[p]:Destroy() heldHLs[p] = nil end
+end
+
+local function pickUp(p)
+    if not simulatedByMe(p) then
+        notify("Telekinesis", "You don't control that part (another player or the server does). Get closer or pick another.")
+        return
+    end
+    for i = 1, cfg.slots do
+        if not slots[i] then
+            slots[i] = p
+            order[#order + 1] = p
+            heldHLs[p] = highlight(nil, p, Color3.fromRGB(190, 120, 255))
+            return
+        end
+    end
+    notify("Telekinesis", "All " .. cfg.slots .. " slots are full. Fire one first.")
+end
+
+local function fire(target)
+    local p = table.remove(order, 1)
+    if not p then return false end
+    removeHeld(p)
+    if not p.Parent then return true end
+    local dir = target - p.Position
+    if dir.Magnitude < 0.1 then return true end
+    local vel = dir.Unit * cfg.launchSpeed
+    -- keep forcing full speed for a few frames so collisions/friction can't eat the launch
+    task.spawn(function()
+        for _ = 1, 6 do
+            if not p.Parent then break end
+            pcall(function()
+                p.AssemblyLinearVelocity = vel
+                p.AssemblyAngularVelocity = Vector3.new(math.random(-30, 30), math.random(-30, 30), math.random(-30, 30))
+            end)
+            RunService.Heartbeat:Wait()
+        end
+    end)
+    return true
+end
+
+local function dropAll()
+    for _, p in ipairs(order) do
+        if heldHLs[p] then heldHLs[p]:Destroy() end
+        if p.Parent then pcall(function() p.AssemblyLinearVelocity = Vector3.zero end) end
+    end
+    heldHLs, order, slots = {}, {}, {}
+end
+
+-- Where slot i sits: a half circle in the plane of your shoulders and up, from your
+-- right shoulder, over your head, to your left shoulder.
+local function slotPosition(i, head, rootCF)
+    local a = math.pi * (i - 1) / math.max(cfg.slots - 1, 1)
+    local center = head + rootCF.UpVector * cfg.lift - rootCF.LookVector * cfg.back
+    return center + rootCF.RightVector * (math.cos(a) * cfg.radius) + rootCF.UpVector * (math.sin(a) * cfg.radius)
+end
+
+local function disable()
+    enabled = false
+    for _, c in ipairs(conns) do c:Disconnect() end
+    conns = {}
+    dropAll()
+    if hoverHL then hoverHL:Destroy() hoverHL = nil end
+end
+
+local function enable()
+    if enabled then return end
+    enabled = true
+    conns[#conns + 1] = UserInputService.InputBegan:Connect(function(input, gp)
+        if gp then return end
+        if input.UserInputType == Enum.UserInputType.MouseButton1 then
+            local inst, point = mouseHit()
+            local p = grabbable(inst)
+            if p and #order < cfg.slots then
+                pickUp(p)
+            elseif #order > 0 then
+                fire(point)
+            end
+        elseif input.KeyCode == Enum.KeyCode.E then
+            local _, point = mouseHit()
+            fire(point)
+        elseif input.KeyCode == Enum.KeyCode.X then
+            dropAll()
+        end
+    end)
+    conns[#conns + 1] = RunService.Heartbeat:Connect(function()
+        -- hover highlight for things you could pick up
+        if #order < cfg.slots then
+            local inst = mouseHit()
+            local p = grabbable(inst)
+            hoverHL = highlight(hoverHL, p, p and (simulatedByMe(p) and Color3.fromRGB(80, 200, 255) or Color3.fromRGB(255, 90, 90)))
+        else
+            hoverHL = highlight(hoverHL, nil)
+        end
+
+        local char = lp.Character
+        local root = char and char:FindFirstChild("HumanoidRootPart")
+        local headPart = char and char:FindFirstChild("Head")
+        if not root then return end
+        local head = headPart and headPart.Position or (root.Position + root.CFrame.UpVector * 2)
+
+        for i = 1, cfg.slots do
+            local p = slots[i]
+            if p then
+                if not p.Parent or p.Anchored then
+                    removeHeld(p)
+                else
+                    local target = slotPosition(i, head, root.CFrame)
+                    local vel = (target - p.Position) * cfg.stiffness + root.AssemblyLinearVelocity
+                    if vel.Magnitude > cfg.maxVel then vel = vel.Unit * cfg.maxVel end
+                    pcall(function()
+                        p.AssemblyLinearVelocity = vel
+                        p.AssemblyAngularVelocity = p.AssemblyAngularVelocity * 0.8
+                    end)
+                end
+            end
+        end
+    end)
+end
+
+return {
+    PluginName = "Telekinesis",
+    PluginDescription = "Pull loose objects into a half circle above your head, then fire them where you click",
+    Commands = {
+        telekinesis = {
+            ListName = "telekinesis / tk [launchspeed]",
+            Description = "Click loose parts to hold up to 8 above your head; click anywhere to fire the oldest one there. E fires, X drops all.",
+            Aliases = { "tk" },
+            Function = function(args, speaker)
+                cfg.launchSpeed = tonumber(args[1]) or cfg.launchSpeed
+                enable()
+                notify("Telekinesis", ("On. Click loose parts to hold them (up to %d), click anywhere to fire. E fires, X drops all. Launch %d.")
+                    :format(cfg.slots, cfg.launchSpeed))
+            end,
+        },
+        untelekinesis = {
+            ListName = "untelekinesis / untk",
+            Description = "Turns telekinesis off and drops everything",
+            Aliases = { "untk" },
+            Function = function(args, speaker)
+                disable()
+                notify("Telekinesis", "Off")
+            end,
+        },
+    },
+}

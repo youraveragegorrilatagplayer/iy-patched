@@ -1,0 +1,327 @@
+-- Part Grab: click a loose part to pick it up, drag it with your cursor, flick to throw.
+-- Moves only unanchored parts your client simulates (the loose parts near you), so
+-- other players see what you do with them.
+--
+-- While grab mode is on:
+--   Left click (hold)  pick up the part under your cursor and drag it
+--   Release            drop it; moving the mouse fast as you let go throws it
+--   Scroll             move the held part closer / farther
+--   T                  launch the held part hard toward where you're aiming
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local lp = Players.LocalPlayer
+
+local cfg = {
+    minDist = 4, maxDist = 60, scrollStep = 3,
+    stiffness = 18,       -- how hard the part chases your cursor
+    maxVel = 300,
+    throwMult = 1.6,      -- how much of your flick speed carries into the throw
+    launchSpeed = 1500,   -- T key launch speed (studs/sec); change with: pgrab [speed]
+}
+
+local enabled = false
+local conns = {}
+local held, holdDist = nil, 12
+local samples = {}        -- recent {time, position} of the hold point, for throw speed
+local hoverHL, heldHL
+
+local function isCharacterPart(p)
+    local m = p:FindFirstAncestorOfClass("Model")
+    return m ~= nil and m:FindFirstChildOfClass("Humanoid") ~= nil
+end
+
+local function simulatedByMe(p)
+    if isnetworkowner then
+        local ok, res = pcall(isnetworkowner, p)
+        if ok then return res end
+    end
+    return p.ReceiveAge == 0
+end
+
+local function mouseRay()
+    local cam = workspace.CurrentCamera
+    local m = UserInputService:GetMouseLocation()
+    return cam:ViewportPointToRay(m.X, m.Y)
+end
+
+local function partUnderMouse()
+    local ray = mouseRay()
+    local params = RaycastParams.new()
+    params.FilterType = Enum.RaycastFilterType.Exclude
+    params.FilterDescendantsInstances = { lp.Character }
+    local hit = workspace:Raycast(ray.Origin, ray.Direction * 500, params)
+    if not hit then return nil end
+    local p = hit.Instance
+    if p.Anchored or isCharacterPart(p) then return nil end
+    return p.AssemblyRootPart or p, hit.Position
+end
+
+local function holdPoint()
+    local ray = mouseRay()
+    return ray.Origin + ray.Direction * holdDist
+end
+
+local function highlight(hl, part, color)
+    if not part then
+        if hl then hl.Adornee = nil end
+        return hl
+    end
+    if not hl then
+        hl = Instance.new("Highlight")
+        hl.FillTransparency = 0.7
+        hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+        pcall(function() hl.Parent = (gethui and gethui()) or game:GetService("CoreGui") end)
+    end
+    hl.Adornee = part
+    hl.FillColor = color
+    hl.OutlineColor = color
+    return hl
+end
+
+local function throwVelocity()
+    -- Speed of the hold point over roughly the last 0.1 s.
+    local now = os.clock()
+    local first
+    for _, s in ipairs(samples) do
+        if now - s[1] <= 0.12 then first = s break end
+    end
+    local last = samples[#samples]
+    if not first or not last or last[1] - first[1] < 0.01 then return Vector3.zero end
+    return (last[2] - first[2]) / (last[1] - first[1]) * cfg.throwMult
+end
+
+-- ---- pgtool: body turns to face what you're holding (replicates: it's your own character)
+local toolMode = false        -- true while the Grabber tool is equipped
+local savedAutoRotate = nil
+
+local function faceHeld(pos)
+    local char = lp.Character
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    local root = char and char:FindFirstChild("HumanoidRootPart")
+    if not (hum and root) or hum.SeatPart then return end   -- don't spin the car you're in
+    if savedAutoRotate == nil then savedAutoRotate = hum.AutoRotate end
+    hum.AutoRotate = false
+    local flat = Vector3.new(pos.X, root.Position.Y, pos.Z)
+    if (flat - root.Position).Magnitude > 0.5 then
+        root.CFrame = CFrame.lookAt(root.Position, flat)
+    end
+end
+
+local function stopFacing()
+    if savedAutoRotate ~= nil then
+        local char = lp.Character
+        local hum = char and char:FindFirstChildOfClass("Humanoid")
+        if hum then hum.AutoRotate = savedAutoRotate end
+        savedAutoRotate = nil
+    end
+end
+
+local function release(vel)
+    if held and held.Parent then
+        pcall(function()
+            held.AssemblyLinearVelocity = vel or Vector3.zero
+        end)
+    end
+    held = nil
+    samples = {}
+    heldHL = highlight(heldHL, nil)
+    stopFacing()
+end
+
+local function grab()
+    local p, hitPos = partUnderMouse()
+    if not p then return end
+    held = p
+    local ray = mouseRay()
+    holdDist = math.clamp((hitPos - ray.Origin).Magnitude, cfg.minDist, cfg.maxDist)
+    samples = {}
+    if not simulatedByMe(p) then
+        notify("Part Grab", "You don't control that part yet. Get closer, or another player has it. It may only move on your screen.")
+    end
+end
+
+local function enable(quiet)
+    if enabled then return end
+    enabled = true
+    conns[#conns + 1] = UserInputService.InputBegan:Connect(function(input, gp)
+        if gp then return end
+        if input.UserInputType == Enum.UserInputType.MouseButton1 then
+            grab()
+        elseif input.KeyCode == Enum.KeyCode.T and held then
+            -- Launch: keep forcing full speed for a few frames so friction, collisions
+            -- and the server's first physics step can't eat the throw.
+            local part = held
+            local vel = mouseRay().Direction.Unit * cfg.launchSpeed
+            release(vel)
+            task.spawn(function()
+                for _ = 1, 6 do
+                    if not part.Parent then break end
+                    pcall(function()
+                        part.AssemblyLinearVelocity = vel
+                        part.AssemblyAngularVelocity = Vector3.new(math.random(-30, 30), math.random(-30, 30), math.random(-30, 30))
+                    end)
+                    RunService.Heartbeat:Wait()
+                end
+            end)
+        end
+    end)
+    conns[#conns + 1] = UserInputService.InputEnded:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 and held then
+            local v = throwVelocity()
+            if v.Magnitude > cfg.maxVel * 2 then v = v.Unit * cfg.maxVel * 2 end
+            release(v)
+        end
+    end)
+    conns[#conns + 1] = UserInputService.InputChanged:Connect(function(input, gp)
+        if held and input.UserInputType == Enum.UserInputType.MouseWheel then
+            holdDist = math.clamp(holdDist + input.Position.Z * cfg.scrollStep, cfg.minDist, cfg.maxDist)
+        end
+    end)
+    conns[#conns + 1] = RunService.Heartbeat:Connect(function()
+        if not held then
+            local p = partUnderMouse()
+            hoverHL = highlight(hoverHL, p, p and (simulatedByMe(p) and Color3.fromRGB(80, 200, 255) or Color3.fromRGB(255, 90, 90)))
+            return
+        end
+        hoverHL = highlight(hoverHL, nil)
+        if not held.Parent or held.Anchored then release() return end
+        heldHL = highlight(heldHL, held, simulatedByMe(held) and Color3.fromRGB(90, 255, 120) or Color3.fromRGB(255, 90, 90))
+
+        local target = holdPoint()
+        samples[#samples + 1] = { os.clock(), target }
+        if #samples > 30 then table.remove(samples, 1) end
+
+        local vel = (target - held.Position) * cfg.stiffness
+        if vel.Magnitude > cfg.maxVel then vel = vel.Unit * cfg.maxVel end
+        pcall(function()
+            held.AssemblyLinearVelocity = vel
+            held.AssemblyAngularVelocity = held.AssemblyAngularVelocity * 0.8
+        end)
+        if toolMode then faceHeld(held.Position) end
+    end)
+    if not quiet then
+        notify("Part Grab", "On. Hold left click on a loose part to drag it; flick and let go to throw; T to launch; scroll for distance.")
+    end
+end
+
+local function disable()
+    enabled = false
+    release()
+    stopFacing()
+    for _, c in ipairs(conns) do c:Disconnect() end
+    conns = {}
+    if hoverHL then hoverHL:Destroy() hoverHL = nil end
+    if heldHL then heldHL:Destroy() heldHL = nil end
+end
+
+-- ---- pgtool: a "Grabber" tool in your backpack. Equipping it turns on grab mode.
+-- The tool itself is client-only (others can't see it), but equipping ANY tool makes your
+-- character's Animate script play the arm-raised hold pose, and animations on your own
+-- character replicate, so others see your arm up. Your body also turns to face the
+-- object you're holding, which replicates too.
+local tool, respawnConn, holdTrack
+
+local function playHoldPose(char)
+    -- The default Animate script already plays the hold pose when a tool is equipped.
+    -- Only play it ourselves if this game removed that script.
+    if not char or char:FindFirstChild("Animate") then return end
+    local hum = char:FindFirstChildOfClass("Humanoid")
+    local animator = hum and hum:FindFirstChildOfClass("Animator")
+    if not animator then return end
+    local a = Instance.new("Animation")
+    -- Roblox's own default "toolnone" animations (arm held out forward)
+    a.AnimationId = (hum.RigType == Enum.HumanoidRigType.R15) and "rbxassetid://507768375" or "rbxassetid://182393478"
+    local ok, track = pcall(function() return animator:LoadAnimation(a) end)
+    if ok and track then
+        holdTrack = track
+        track.Priority = Enum.AnimationPriority.Action
+        track.Looped = true
+        track:Play()
+    end
+end
+
+local function stopHoldPose()
+    if holdTrack then holdTrack:Stop() holdTrack = nil end
+end
+
+local function makeTool()
+    if tool then tool:Destroy() end
+    local backpack = lp:FindFirstChildOfClass("Backpack") or lp:WaitForChild("Backpack", 5)
+    if not backpack then return end
+    tool = Instance.new("Tool")
+    tool.Name = "Grabber"
+    tool.RequiresHandle = false
+    tool.CanBeDropped = false
+    tool.ToolTip = "Hold click: drag. Flick + release: throw. T: launch. Scroll: distance."
+    tool.Equipped:Connect(function()
+        toolMode = true
+        enable(true)
+        playHoldPose(lp.Character)
+    end)
+    tool.Unequipped:Connect(function()
+        toolMode = false
+        stopHoldPose()
+        disable()
+    end)
+    tool.Parent = backpack
+end
+
+local function removeTool()
+    if respawnConn then respawnConn:Disconnect() respawnConn = nil end
+    stopHoldPose()
+    toolMode = false
+    if tool then tool:Destroy() tool = nil end
+    disable()
+end
+
+return {
+    PluginName = "Part Grab",
+    PluginDescription = "Pick up loose parts with your cursor, drag them, throw them",
+    Commands = {
+        partgrab = {
+            ListName = "partgrab / pgrab [launchspeed]",
+            Description = "Turns on grab mode: hold left click on a loose part to drag it, flick to throw, T to launch, scroll for distance",
+            Aliases = { "pgrab" },
+            Function = function(args, speaker)
+                cfg.launchSpeed = tonumber(args[1]) or cfg.launchSpeed
+                enable()
+            end,
+        },
+        unpartgrab = {
+            ListName = "unpartgrab / unpgrab",
+            Description = "Turns off grab mode and drops whatever you're holding",
+            Aliases = { "unpgrab" },
+            Function = function(args, speaker)
+                disable()
+                notify("Part Grab", "Off")
+            end,
+        },
+        pgtool = {
+            ListName = "pgtool [launchspeed]",
+            Description = "Gives you a Grabber tool: equip it to grab/throw parts; your arm raises and you face what you hold (others see that)",
+            Aliases = {},
+            Function = function(args, speaker)
+                cfg.launchSpeed = tonumber(args[1]) or cfg.launchSpeed
+                makeTool()
+                if respawnConn then respawnConn:Disconnect() end
+                respawnConn = lp.CharacterAdded:Connect(function()
+                    toolMode = false
+                    disable()
+                    task.wait(1)
+                    makeTool()
+                end)
+                notify("Part Grab", "Grabber added to your backpack. Equip it to grab.")
+            end,
+        },
+        unpgtool = {
+            ListName = "unpgtool",
+            Description = "Removes the Grabber tool",
+            Aliases = {},
+            Function = function(args, speaker)
+                removeTool()
+                notify("Part Grab", "Grabber removed")
+            end,
+        },
+    },
+}

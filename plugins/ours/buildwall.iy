@@ -1,0 +1,236 @@
+-- Build Wall: draw walls on the ground (F3X style) that shove loose objects away.
+--
+--   bw [height] [thickness]   enter build mode: click the start point, then click the end point
+--                             (Right click or Esc cancels). Stays in build mode for more walls.
+--   unbw                      leave build mode
+--   undowall                  remove the last wall
+--   clearwalls                remove all walls
+--   wallpush [strength]       optional shove for things touching a wall (default 0 = plain solid wall)
+--
+-- The walls only exist on YOUR client. They still block you and anything your client
+-- simulates (loose parts near you), and those collisions/pushes replicate, so others see
+-- things bounce off an invisible wall. Other players walk straight through.
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local lp = Players.LocalPlayer
+
+-- strength 0 = plain solid wall: things only stop when they actually hit it.
+-- (wallpush N turns on a shove, and even then only for things touching the wall.)
+local cfg = { height = 12, thickness = 2, strength = 0, margin = 0.5 }
+local walls = {}
+local folder
+local buildConns = {}
+local repelConn
+local preview, startPoint
+
+local function simulatedByMe(p)
+    if isnetworkowner then
+        local ok, res = pcall(isnetworkowner, p)
+        if ok then return res end
+    end
+    return p.ReceiveAge == 0
+end
+
+local function isCharacterPart(p)
+    local m = p:FindFirstAncestorOfClass("Model")
+    return m ~= nil and m:FindFirstChildOfClass("Humanoid") ~= nil
+end
+
+local function getFolder()
+    if not folder or not folder.Parent then
+        folder = Instance.new("Folder")
+        folder.Name = "BuiltWalls"
+        folder.Parent = workspace
+    end
+    return folder
+end
+
+local function mousePoint()
+    local cam = workspace.CurrentCamera
+    local m = UserInputService:GetMouseLocation()
+    local ray = cam:ViewportPointToRay(m.X, m.Y)
+    local params = RaycastParams.new()
+    params.FilterType = Enum.RaycastFilterType.Exclude
+    params.FilterDescendantsInstances = { lp.Character, preview }
+    local hit = workspace:Raycast(ray.Origin, ray.Direction * 1000, params)
+    return hit and hit.Position
+end
+
+-- Size and place a part as a wall running from a to b on the ground.
+local function shapeWall(part, a, b)
+    local flat = Vector3.new(b.X - a.X, 0, b.Z - a.Z)
+    local length = math.max(flat.Magnitude, 1)
+    local dir = flat.Magnitude > 0.01 and flat.Unit or Vector3.new(0, 0, 1)
+    local baseY = math.min(a.Y, b.Y)
+    local mid = Vector3.new((a.X + b.X) / 2, baseY + cfg.height / 2, (a.Z + b.Z) / 2)
+    -- local Z runs along the wall, local X is the wall's thickness (its push direction)
+    part.Size = Vector3.new(cfg.thickness, cfg.height, length)
+    part.CFrame = CFrame.lookAt(mid, mid + dir)
+end
+
+local function newWallPart(isPreview)
+    local p = Instance.new("Part")
+    p.Name = isPreview and "WallPreview" or "Wall"
+    p.Anchored = true
+    p.CanCollide = not isPreview
+    p.CanQuery = not isPreview
+    p.CanTouch = false
+    p.CastShadow = false
+    p.Material = Enum.Material.Glass
+    p.Color = isPreview and Color3.fromRGB(120, 255, 160) or Color3.fromRGB(80, 170, 255)
+    p.Transparency = isPreview and 0.6 or 0.45
+    p.TopSurface = Enum.SurfaceType.Smooth
+    p.BottomSurface = Enum.SurfaceType.Smooth
+    p.Parent = getFolder()
+    return p
+end
+
+local function startRepel()
+    if repelConn then return end
+    local params = OverlapParams.new()
+    params.FilterType = Enum.RaycastFilterType.Exclude
+    repelConn = RunService.Heartbeat:Connect(function()
+        if cfg.strength <= 0 or #walls == 0 then return end
+        local char = lp.Character
+        local root = char and char:FindFirstChild("HumanoidRootPart")
+        -- never push yourself or whatever you're attached to (your car, etc.)
+        local attached = {}
+        if root then
+            local ok, connected = pcall(function() return root:GetConnectedParts(true) end)
+            if ok then for _, p in ipairs(connected) do attached[p.AssemblyRootPart or p] = true end end
+        end
+        params.FilterDescendantsInstances = { char, folder }
+        for _, w in ipairs(walls) do
+            if w.Parent then
+                local m = cfg.margin
+                local zone = w.Size + Vector3.new(2 * m, 2 * m, 2 * m)
+                local done = {}
+                for _, p in ipairs(workspace:GetPartBoundsInBox(w.CFrame, zone, params)) do
+                    local r = p.AssemblyRootPart or p
+                    if not done[r] and not r.Anchored and not attached[r] and not isCharacterPart(r) and simulatedByMe(r) then
+                        done[r] = true
+                        local lpos = w.CFrame:PointToObjectSpace(r.Position)
+                        local side = (lpos.X >= 0) and 1 or -1
+                        local normal = w.CFrame.RightVector * side
+                        local reach = w.Size.X / 2 + m
+                        local closeness = 1 - math.clamp(math.abs(lpos.X) / reach, 0, 1)
+                        local push = cfg.strength * (1 + 2 * closeness)
+                        pcall(function()
+                            local v = r.AssemblyLinearVelocity
+                            local outward = v:Dot(normal)
+                            if outward < push then
+                                r.AssemblyLinearVelocity = v + normal * (push - outward)
+                            end
+                        end)
+                    end
+                end
+            end
+        end
+    end)
+end
+
+local function cancelPlacement()
+    startPoint = nil
+    if preview then preview:Destroy() preview = nil end
+end
+
+local function stopBuilding()
+    cancelPlacement()
+    for _, c in ipairs(buildConns) do c:Disconnect() end
+    buildConns = {}
+end
+
+local function startBuilding()
+    stopBuilding()
+    buildConns[#buildConns + 1] = UserInputService.InputBegan:Connect(function(input, gp)
+        if gp then return end
+        if input.UserInputType == Enum.UserInputType.MouseButton1 then
+            local pt = mousePoint()
+            if not pt then return end
+            if not startPoint then
+                startPoint = pt
+                preview = newWallPart(true)
+                shapeWall(preview, startPoint, pt)
+            else
+                local w = newWallPart(false)
+                shapeWall(w, startPoint, pt)
+                walls[#walls + 1] = w
+                cancelPlacement()
+                if cfg.strength > 0 then startRepel() end
+            end
+        elseif input.UserInputType == Enum.UserInputType.MouseButton2 or input.KeyCode == Enum.KeyCode.Escape then
+            cancelPlacement()
+        end
+    end)
+    buildConns[#buildConns + 1] = RunService.RenderStepped:Connect(function()
+        if startPoint and preview then
+            local pt = mousePoint()
+            if pt then shapeWall(preview, startPoint, pt) end
+        end
+    end)
+end
+
+local function clearWalls()
+    for _, w in ipairs(walls) do w:Destroy() end
+    walls = {}
+    if repelConn then repelConn:Disconnect() repelConn = nil end
+end
+
+return {
+    PluginName = "Build Wall",
+    PluginDescription = "Draw walls on the ground that shove loose objects away",
+    Commands = {
+        buildwall = {
+            ListName = "buildwall / bw [height] [thickness]",
+            Description = "Build mode: click a start point, then an end point, to place a wall. Right click / Esc cancels.",
+            Aliases = { "bw" },
+            Function = function(args, speaker)
+                cfg.height = tonumber(args[1]) or cfg.height
+                cfg.thickness = tonumber(args[2]) or cfg.thickness
+                startBuilding()
+                notify("Build Wall", ("Click the start, then the end. Height %d, thickness %d. unbw to stop building.")
+                    :format(cfg.height, cfg.thickness))
+            end,
+        },
+        unbuildwall = {
+            ListName = "unbuildwall / unbw",
+            Description = "Leaves build mode (walls stay)",
+            Aliases = { "unbw" },
+            Function = function(args, speaker)
+                stopBuilding()
+                notify("Build Wall", "Stopped building. " .. #walls .. " wall(s) up.")
+            end,
+        },
+        undowall = {
+            ListName = "undowall",
+            Description = "Removes the last wall you placed",
+            Aliases = {},
+            Function = function(args, speaker)
+                local w = table.remove(walls)
+                if w then w:Destroy() end
+                notify("Build Wall", #walls .. " wall(s) left")
+            end,
+        },
+        clearwalls = {
+            ListName = "clearwalls",
+            Description = "Removes all your walls",
+            Aliases = {},
+            Function = function(args, speaker)
+                clearWalls()
+                notify("Build Wall", "All walls removed")
+            end,
+        },
+        wallpush = {
+            ListName = "wallpush [strength]",
+            Description = "Optional: walls also shove away loose objects that touch them (0 = off, the default)",
+            Aliases = {},
+            Function = function(args, speaker)
+                cfg.strength = tonumber(args[1]) or 0
+                if cfg.strength > 0 and #walls > 0 then startRepel() end
+                notify("Build Wall", cfg.strength > 0 and ("Walls shove touching objects at " .. cfg.strength)
+                    or "Walls are plain solid walls (no push)")
+            end,
+        },
+    },
+}

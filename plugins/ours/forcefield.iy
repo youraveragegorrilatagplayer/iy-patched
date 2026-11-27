@@ -1,0 +1,123 @@
+-- Forcefield: loose objects that come too close get shoved away from you.
+-- Works on unanchored parts your client simulates (loose stuff near you), so other
+-- players see things bounce off you. It can't move other players' characters.
+--
+--   ff [radius] [strength]   turn it on (default radius 15, strength 120)
+--   unff                     turn it off
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local lp = Players.LocalPlayer
+
+local cfg = { radius = 15, strength = 120, showBubble = true }
+local conn, bubble
+
+local function simulatedByMe(p)
+    if isnetworkowner then
+        local ok, res = pcall(isnetworkowner, p)
+        if ok then return res end
+    end
+    return p.ReceiveAge == 0
+end
+
+local function isCharacterPart(p)
+    local m = p:FindFirstAncestorOfClass("Model")
+    return m ~= nil and m:FindFirstChildOfClass("Humanoid") ~= nil
+end
+
+local function stop()
+    if conn then conn:Disconnect() conn = nil end
+    if bubble then bubble:Destroy() bubble = nil end
+end
+
+local function start()
+    stop()
+    if cfg.showBubble then
+        -- Only you see this bubble.
+        bubble = Instance.new("Part")
+        bubble.Name = "ForcefieldBubble"
+        bubble.Shape = Enum.PartType.Ball
+        bubble.Material = Enum.Material.ForceField
+        bubble.Color = Color3.fromRGB(80, 200, 255)
+        bubble.Size = Vector3.one * cfg.radius * 2
+        bubble.Anchored = true
+        bubble.CanCollide = false
+        bubble.CanQuery = false
+        bubble.CanTouch = false
+        bubble.CastShadow = false
+        bubble.Parent = workspace
+    end
+
+    local params = OverlapParams.new()
+    params.FilterType = Enum.RaycastFilterType.Exclude
+
+    conn = RunService.Heartbeat:Connect(function()
+        local char = lp.Character
+        local root = char and char:FindFirstChild("HumanoidRootPart")
+        if not root then return end
+        local center = root.Position
+        if bubble then bubble.CFrame = CFrame.new(center) end
+
+        -- Never push yourself or whatever you're attached to (like the car you're driving).
+        local attached = {}
+        local ok, connected = pcall(function() return root:GetConnectedParts(true) end)
+        if ok then for _, p in ipairs(connected) do attached[p.AssemblyRootPart or p] = true end end
+
+        params.FilterDescendantsInstances = { char, bubble }
+        local done = {}
+        for _, p in ipairs(workspace:GetPartBoundsInRadius(center, cfg.radius, params)) do
+            local r = p.AssemblyRootPart or p
+            if not done[r] and not r.Anchored and not attached[r] and not isCharacterPart(r) and simulatedByMe(r) then
+                done[r] = true
+                local offset = r.Position - center
+                local dist = offset.Magnitude
+                local dir = dist > 0.1 and offset.Unit or Vector3.yAxis
+                -- harder the closer it gets: 1x at the edge, 3x at the center
+                local push = cfg.strength * (1 + 2 * (1 - math.clamp(dist / cfg.radius, 0, 1)))
+                pcall(function()
+                    local v = r.AssemblyLinearVelocity
+                    local outward = v:Dot(dir)
+                    if outward < push then
+                        r.AssemblyLinearVelocity = v + dir * (push - outward)
+                    end
+                end)
+            end
+        end
+    end)
+end
+
+return {
+    PluginName = "Forcefield",
+    PluginDescription = "Pushes away loose objects that get too close to you",
+    Commands = {
+        forcefield = {
+            ListName = "forcefield / ff [radius] [strength]",
+            Description = "Shoves loose objects away from you when they get within the radius",
+            Aliases = { "ff" },
+            Function = function(args, speaker)
+                cfg.radius = tonumber(args[1]) or cfg.radius
+                cfg.strength = tonumber(args[2]) or cfg.strength
+                start()
+                notify("Forcefield", ("On: radius %d, strength %d"):format(cfg.radius, cfg.strength))
+            end,
+        },
+        unforcefield = {
+            ListName = "unforcefield / unff",
+            Description = "Turns the forcefield off",
+            Aliases = { "unff" },
+            Function = function(args, speaker)
+                stop()
+                notify("Forcefield", "Off")
+            end,
+        },
+        ffbubble = {
+            ListName = "ffbubble",
+            Description = "Shows or hides the forcefield bubble (only you see it)",
+            Aliases = {},
+            Function = function(args, speaker)
+                cfg.showBubble = not cfg.showBubble
+                if conn then start() end
+                notify("Forcefield", "Bubble " .. (cfg.showBubble and "shown" or "hidden"))
+            end,
+        },
+    },
+}

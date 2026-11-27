@@ -1,0 +1,193 @@
+-- Part Ring: loose parts orbit around your character.
+-- Watches the WHOLE map for unanchored parts and grabs every one your client simulates.
+-- Roblox only lets your client simulate loose parts near you, so that is the real range:
+-- walk around loose stuff and it joins the ring, and it stays yours while it orbits you.
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local lp = Players.LocalPlayer
+
+local cfg = {
+    radius    = 8,          -- smallest ring radius
+    maxRadius = 30,         -- ring never grows past this; extra parts just pack tighter
+    pack      = 0.8,        -- <1 = parts overlap slightly for a denser look
+    speed     = 1.5,        -- orbit speed
+    height    = 3,          -- height above your root part
+    maxParts  = math.huge,  -- no cap
+    maxVel    = 250,
+}
+local conn
+local parts = {}           -- parts currently in the ring, in a stable order
+local angles = {}          -- part -> its angle offset around the ring
+local ringRadius = cfg.radius     -- current (smoothed) radius
+local targetRadius = cfg.radius
+local candidates = {}      -- every loose part on the map (set)
+local watchConns = {}
+local lastScan = 0
+
+local function isCharacterPart(p)
+    local m = p:FindFirstAncestorOfClass("Model")
+    return m ~= nil and m:FindFirstChildOfClass("Humanoid") ~= nil
+end
+
+local function simulatedByMe(p)
+    if isnetworkowner then
+        local ok, res = pcall(isnetworkowner, p)
+        if ok then return res end
+    end
+    return p.ReceiveAge == 0
+end
+
+local function consider(p)
+    if p:IsA("BasePart") and not p.Anchored and not isCharacterPart(p) then
+        candidates[p] = true
+    end
+end
+
+local function startWatching()
+    if #watchConns > 0 then return end
+    for _, d in ipairs(workspace:GetDescendants()) do consider(d) end
+    watchConns[#watchConns + 1] = workspace.DescendantAdded:Connect(consider)
+    watchConns[#watchConns + 1] = workspace.DescendantRemoving:Connect(function(d) candidates[d] = nil end)
+end
+
+local function stopWatching()
+    for _, c in ipairs(watchConns) do c:Disconnect() end
+    watchConns = {}
+    candidates = {}
+end
+
+local function usable(p, char)
+    return p.Parent and not p.Anchored and p.AssemblyRootPart == p
+        and not (char and p:IsDescendantOf(char)) and simulatedByMe(p)
+end
+
+-- Horizontal footprint of a part, capped so one huge part doesn't eat the ring.
+local function width(p)
+    return math.min(math.max(p.Size.X, p.Size.Z), 8)
+end
+
+local function scan()
+    local char = lp.Character
+    -- Keep parts already in the ring in the same order (so they don't jump around),
+    -- then append newly grabbed ones at the end.
+    local list, have = {}, {}
+    for _, p in ipairs(parts) do
+        if usable(p, char) then
+            list[#list + 1] = p
+            have[p] = true
+        end
+    end
+    for p in pairs(candidates) do
+        if #list >= cfg.maxParts then break end
+        if not p.Parent or p.Anchored then
+            candidates[p] = nil
+        elseif not have[p] and usable(p, char) then
+            list[#list + 1] = p
+            have[p] = true
+        end
+    end
+    parts = list
+
+    -- Lay parts edge to edge around one ring. The radius is just big enough to fit them,
+    -- clamped between cfg.radius and cfg.maxRadius; past the max they overlap (denser).
+    local total = 0
+    for _, p in ipairs(list) do total = total + width(p) * cfg.pack end
+    local minR = math.min(cfg.radius, cfg.maxRadius)
+    targetRadius = math.clamp(total / (2 * math.pi), minR, cfg.maxRadius)
+    angles = {}
+    local run = 0
+    for _, p in ipairs(list) do
+        local w = width(p) * cfg.pack
+        angles[p] = (total > 0) and ((run + w / 2) / total) * math.pi * 2 or 0
+        run = run + w
+    end
+end
+
+local function stop()
+    if conn then conn:Disconnect() conn = nil end
+    for _, p in ipairs(parts) do
+        if p.Parent then
+            pcall(function()
+                p.AssemblyLinearVelocity = Vector3.zero
+                p.AssemblyAngularVelocity = Vector3.zero
+            end)
+        end
+    end
+    parts = {}
+    angles = {}
+    ringRadius, targetRadius = cfg.radius, cfg.radius
+    stopWatching()
+end
+
+local function start()
+    stop()
+    startWatching()
+    conn = RunService.Heartbeat:Connect(function(dt)
+        local char = lp.Character
+        local root = char and char:FindFirstChild("HumanoidRootPart")
+        if not root then return end
+
+        if os.clock() - lastScan > 0.5 then
+            lastScan = os.clock()
+            scan()
+        end
+
+        if #parts == 0 then return end
+        -- Grow/shrink the radius smoothly instead of snapping when parts join.
+        ringRadius = ringRadius + (targetRadius - ringRadius) * math.min(1, dt * 2)
+        local r = ringRadius
+        local t = os.clock() * cfg.speed
+        for _, p in ipairs(parts) do
+            local a = t + (angles[p] or 0)
+            local target = root.Position + Vector3.new(math.cos(a) * r, cfg.height, math.sin(a) * r)
+            local vel = (target - p.Position) * 8
+            if vel.Magnitude > cfg.maxVel then vel = vel.Unit * cfg.maxVel end
+            pcall(function()
+                p.AssemblyLinearVelocity = vel
+                p.AssemblyAngularVelocity = Vector3.new(0, 4, 0)
+            end)
+        end
+    end)
+end
+
+return {
+    PluginName = "Part Ring",
+    PluginDescription = "Every loose part you control orbits around you (others can see it)",
+    Commands = {
+        partring = {
+            ListName = "partring / pring [maxradius] [speed] [height]",
+            Description = "Grabs every loose part you control into one dense ring that widens as it fills (up to maxradius).",
+            Aliases = { "pring" },
+            Function = function(args, speaker)
+                cfg.maxRadius = tonumber(args[1]) or cfg.maxRadius
+                cfg.speed     = tonumber(args[2]) or cfg.speed
+                cfg.height    = tonumber(args[3]) or cfg.height
+                start()
+                task.delay(1.5, function()
+                    local total = 0
+                    for _ in pairs(candidates) do total = total + 1 end
+                    notify("Part Ring", ("%d in ring / %d loose parts on the map"):format(#parts, total))
+                end)
+            end,
+        },
+        ringcount = {
+            ListName = "ringcount",
+            Description = "Shows how many parts are in the ring vs loose on the map",
+            Aliases = {},
+            Function = function(args, speaker)
+                local total = 0
+                for _ in pairs(candidates) do total = total + 1 end
+                notify("Part Ring", ("%d in ring / %d loose parts on the map"):format(#parts, total))
+            end,
+        },
+        unpartring = {
+            ListName = "unpartring / unpring",
+            Description = "Stops the part ring and drops the parts",
+            Aliases = { "unpring" },
+            Function = function(args, speaker)
+                stop()
+                notify("Part Ring", "Stopped")
+            end,
+        },
+    },
+}

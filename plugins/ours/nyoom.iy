@@ -1,0 +1,547 @@
+-- NYEOOM: instant velocity for whatever you're sitting in.
+-- Works when the game lets the driver simulate the vehicle (most driveable cars do),
+-- so other players see it too.
+--
+--   nyoom [speed]            one instant burst forward (default 300 studs/s)
+--   nyoomkey [key] [speed]   tap the key for a burst, hold it to keep accelerating
+--   unnyoomkey               remove the key
+--   nyoomstop                kill the vehicle's speed instantly (brakes)
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local lp = Players.LocalPlayer
+
+local cfg = {
+    burst = 300,        -- studs/s added instantly on a tap / command
+    accel = 400,        -- studs/s added per second while the key is held
+    key = Enum.KeyCode.B,
+}
+local keyConns = {}
+local holding = false
+
+local function simulatedByMe(p)
+    if isnetworkowner then
+        local ok, res = pcall(isnetworkowner, p)
+        if ok then return res end
+    end
+    return p.ReceiveAge == 0
+end
+
+local function isMine(inst)
+    local c = lp.Character
+    return c ~= nil and (inst == c or inst:IsDescendantOf(c))
+end
+
+local VEHICLE_NAMES = { chassis = true, body = true, engine = true, driveseat = true, vehicleseat = true, carbody = true }
+local function looksLikeVehicle(model)
+    for _, d in ipairs(model:GetDescendants()) do
+        if d:IsA("VehicleSeat") or (d:IsA("BasePart") and VEHICLE_NAMES[d.Name:lower()]) then
+            return true
+        end
+    end
+    return false
+end
+
+-- Find what you're riding. Games attach you to cars in different ways, so try each:
+--   1. a real seat (Humanoid.SeatPart)
+--   2. anything welded/jointed to your character
+--   3. your character placed inside the vehicle's model
+--   4. whatever the camera is following
+-- Returns a part of the vehicle and a short description of how it was found.
+local function getSeat()
+    local char = lp.Character
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    local root = char and char:FindFirstChild("HumanoidRootPart")
+
+    if hum and hum.SeatPart then return hum.SeatPart, "seat" end
+
+    if root then
+        local ok, connected = pcall(function() return root:GetConnectedParts(true) end)
+        if ok then
+            for _, p in ipairs(connected) do
+                if not isMine(p) and not p.Anchored then return p, "welded to your character" end
+            end
+        end
+    end
+
+    if char and char.Parent and char.Parent ~= workspace then
+        local m = char.Parent:IsA("Model") and char.Parent or char.Parent:FindFirstAncestorWhichIsA("Model")
+        if m and looksLikeVehicle(m) then
+            for _, p in ipairs(m:GetDescendants()) do
+                if p:IsA("BasePart") and not isMine(p) and not p.Anchored then
+                    return p, "your character is inside its model"
+                end
+            end
+        end
+    end
+
+    local subj = workspace.CurrentCamera and workspace.CurrentCamera.CameraSubject
+    if subj and not isMine(subj) then
+        local p
+        if subj:IsA("BasePart") then p = subj
+        elseif subj:IsA("Humanoid") then p = subj.SeatPart
+        elseif subj:IsA("Model") then p = subj.PrimaryPart or subj:FindFirstChildWhichIsA("BasePart", true) end
+        if p and not p.Anchored then return p, "the camera is following it" end
+    end
+
+    return nil, "nothing found"
+end
+
+-- The whole vehicle: the outermost Model that contains the seat.
+local function getVehicle(seat)
+    local m = seat:FindFirstAncestorWhichIsA("Model")
+    if not m then return seat end
+    while m.Parent and m.Parent ~= workspace and m.Parent:IsA("Model") do
+        m = m.Parent
+    end
+    return m
+end
+
+-- Every separate physics body in the vehicle (chassis, wheels on hinges, etc).
+-- Pushing all of them together keeps the car in one piece.
+local function getAssemblies(vehicle)
+    local roots, seen = {}, {}
+    local parts = vehicle:IsA("BasePart") and { vehicle } or vehicle:GetDescendants()
+    for _, p in ipairs(parts) do
+        if p:IsA("BasePart") and not p.Anchored then
+            local r = p.AssemblyRootPart or p
+            if not seen[r] then
+                seen[r] = true
+                roots[#roots + 1] = r
+            end
+        end
+    end
+    return roots
+end
+
+local function forwardOf(seat, how, vehicle)
+    -- When your character is attached to the vehicle, boost the way your character faces
+    -- (it turns with the car, so this follows steering, slopes and ramps).
+    local char = lp.Character
+    local root = char and char:FindFirstChild("HumanoidRootPart")
+    if root and (how == "seat" or how == "welded to your character") then
+        return root.CFrame.LookVector
+    end
+    -- Otherwise your character doesn't turn with the car, so use the car's own front.
+    if vehicle and vehicle:IsA("Model") then
+        local vs = vehicle:FindFirstChildWhichIsA("VehicleSeat", true)
+        if vs then return vs.CFrame.LookVector end
+        if vehicle.PrimaryPart then return vehicle.PrimaryPart.CFrame.LookVector end
+    end
+    return seat.CFrame.LookVector
+end
+
+local warned = false
+local function push(amount, quiet)
+    local seat, how = getSeat()
+    if not seat then
+        if not quiet then notify("NYEOOM", "Couldn't find what you're riding. Run nyoomwhat while in it and check F9.") end
+        return
+    end
+    local vehicle = getVehicle(seat)
+    local roots = getAssemblies(vehicle)
+    if #roots == 0 then
+        if not quiet then notify("NYEOOM", "This seat is anchored, nothing to push") end
+        return
+    end
+    if not simulatedByMe(seat.AssemblyRootPart or seat) and not warned then
+        warned = true
+        notify("NYEOOM", "The server controls this vehicle, so the boost will only show on your screen and snap back")
+    end
+    local add = forwardOf(seat, how, vehicle) * amount
+    for _, r in ipairs(roots) do
+        pcall(function() r.AssemblyLinearVelocity = r.AssemblyLinearVelocity + add end)
+    end
+end
+
+local function stopVehicle()
+    local seat = getSeat()
+    if not seat then notify("NYEOOM", "Couldn't find what you're riding") return end
+    for _, r in ipairs(getAssemblies(getVehicle(seat))) do
+        pcall(function()
+            r.AssemblyLinearVelocity = Vector3.zero
+            r.AssemblyAngularVelocity = Vector3.zero
+        end)
+    end
+end
+
+local function unbind()
+    for _, c in ipairs(keyConns) do c:Disconnect() end
+    keyConns = {}
+    holding = false
+end
+
+local function bind()
+    unbind()
+    keyConns[#keyConns + 1] = UserInputService.InputBegan:Connect(function(input, gp)
+        if gp or input.KeyCode ~= cfg.key then return end
+        warned = false
+        push(cfg.burst, true)
+        holding = true
+    end)
+    keyConns[#keyConns + 1] = UserInputService.InputEnded:Connect(function(input)
+        if input.KeyCode == cfg.key then holding = false end
+    end)
+    keyConns[#keyConns + 1] = RunService.Heartbeat:Connect(function(dt)
+        if holding then push(cfg.accel * dt, true) end
+    end)
+end
+
+-- ===================================================================== DRAGSTRIP
+-- A long enclosed tunnel centered underneath the map. Drive off the end and you're put
+-- back at the start with your speed kept (and the reverse if you go backwards past the
+-- start). If anything ever escapes the tunnel, it's put back in the middle with its
+-- forward speed. The tunnel only exists on your screen; your car's movement replicates.
+local strip = {
+    length   = 16000,  -- studs from START to FINISH (dragstrip [length] to change)
+    width    = 80,     -- drivable width
+    height   = 40,     -- floor to ceiling
+    thick    = 40,     -- wall/floor/ceiling thickness (thick so fast cars can't pass through)
+    segLen   = 500,
+    gap      = 60,     -- clearance between the tunnel roof and the bottom of the map
+    base     = nil,    -- floor surface at START; computed when the strip is built
+}
+local stripFolder, stripConn, hud, hudLabel
+local stripSaved          -- { target = Instance, pivot = CFrame, charPivot = CFrame }
+local topSpeed, distance, lastAlong, laps = 0, 0, nil, 0
+
+local function stripPart(parent, size, cf, color, material, collide)
+    local p = Instance.new("Part")
+    p.Anchored = true
+    p.CanCollide = collide ~= false
+    p.CanTouch = false
+    p.CastShadow = false
+    p.Size = size
+    p.CFrame = cf
+    p.Color = color
+    p.Material = material or Enum.Material.SmoothPlastic
+    p.TopSurface = Enum.SurfaceType.Smooth
+    p.BottomSurface = Enum.SurfaceType.Smooth
+    p.Parent = parent
+    return p
+end
+
+-- Lowest point and horizontal center of everything currently in the map.
+local function mapBounds()
+    local minY = math.huge
+    local minX, maxX, minZ, maxZ = math.huge, -math.huge, math.huge, -math.huge
+    local fphd = workspace.FallenPartsDestroyHeight
+    for _, d in ipairs(workspace:GetDescendants()) do
+        if d:IsA("BasePart") and not (stripFolder and d:IsDescendantOf(stripFolder)) then
+            local p = d.Position
+            if p.Y > fphd then
+                local r = d.Size.Magnitude / 2
+                if p.Y - r < minY then minY = p.Y - r end
+                if p.X < minX then minX = p.X end
+                if p.X > maxX then maxX = p.X end
+                if p.Z < minZ then minZ = p.Z end
+                if p.Z > maxZ then maxZ = p.Z end
+            end
+        end
+    end
+    -- Terrain can go deeper than any part; leave extra room if the map has any.
+    local hasTerrain = false
+    pcall(function() hasTerrain = workspace.Terrain:CountCells() > 0 end)
+    if hasTerrain then minY = minY - 250 end
+    if minY == math.huge then minY, minX, maxX, minZ, maxZ = 0, 0, 0, 0, 0 end
+    return minY, Vector3.new((minX + maxX) / 2, 0, (minZ + maxZ) / 2), hasTerrain
+end
+
+local function buildSegment(i)
+    local L, W, H, T = strip.segLen, strip.width, strip.height, strip.thick
+    local b = strip.base
+    local z = b.Z + (i + 0.5) * L
+    local seg = Instance.new("Folder")
+    seg.Name = "Segment" .. i
+    local floorColor = (i % 2 == 0) and Color3.fromRGB(38, 38, 42) or Color3.fromRGB(46, 46, 50)
+    -- floor, walls, ceiling
+    stripPart(seg, Vector3.new(W + 2 * T, T, L), CFrame.new(b.X, b.Y - T / 2, z), floorColor)
+    stripPart(seg, Vector3.new(T, H + 2 * T, L), CFrame.new(b.X - W / 2 - T / 2, b.Y + H / 2, z), Color3.fromRGB(28, 28, 32))
+    stripPart(seg, Vector3.new(T, H + 2 * T, L), CFrame.new(b.X + W / 2 + T / 2, b.Y + H / 2, z), Color3.fromRGB(28, 28, 32))
+    stripPart(seg, Vector3.new(W + 2 * T, T, L), CFrame.new(b.X, b.Y + H + T / 2, z), Color3.fromRGB(22, 22, 26))
+    -- markings (no collision): line every segment, dashed center line, wall and ceiling lights
+    stripPart(seg, Vector3.new(W, 0.05, 3), CFrame.new(b.X, b.Y + 0.03, z - L / 2 + 1.5), Color3.fromRGB(255, 255, 255), Enum.Material.Neon, false)
+    for d = 0, 4 do
+        stripPart(seg, Vector3.new(1, 0.05, 40), CFrame.new(b.X, b.Y + 0.03, z - L / 2 + 50 + d * 100), Color3.fromRGB(255, 210, 40), Enum.Material.Neon, false)
+    end
+    stripPart(seg, Vector3.new(0.3, 1.5, L), CFrame.new(b.X - W / 2 + 0.2, b.Y + 4, z), Color3.fromRGB(0, 200, 255), Enum.Material.Neon, false)
+    stripPart(seg, Vector3.new(0.3, 1.5, L), CFrame.new(b.X + W / 2 - 0.2, b.Y + 4, z), Color3.fromRGB(255, 40, 120), Enum.Material.Neon, false)
+    stripPart(seg, Vector3.new(6, 0.3, L), CFrame.new(b.X, b.Y + H - 0.2, z), Color3.fromRGB(240, 240, 255), Enum.Material.Neon, false)
+    seg.Parent = stripFolder
+end
+
+-- A glowing arch across the tunnel (no collision) with a label.
+local function buildGate(z, color, text)
+    local b, W, H = strip.base, strip.width, strip.height
+    local gate = Instance.new("Folder")
+    gate.Name = text
+    stripPart(gate, Vector3.new(W, 0.1, 6), CFrame.new(b.X, b.Y + 0.05, z), color, Enum.Material.Neon, false)
+    stripPart(gate, Vector3.new(2, H, 2), CFrame.new(b.X - W / 2 + 1, b.Y + H / 2, z), color, Enum.Material.Neon, false)
+    stripPart(gate, Vector3.new(2, H, 2), CFrame.new(b.X + W / 2 - 1, b.Y + H / 2, z), color, Enum.Material.Neon, false)
+    local sign = stripPart(gate, Vector3.new(W - 4, 8, 1), CFrame.new(b.X, b.Y + H - 6, z), Color3.fromRGB(10, 10, 12), Enum.Material.SmoothPlastic, false)
+    for _, face in ipairs({ Enum.NormalId.Front, Enum.NormalId.Back }) do
+        local sg = Instance.new("SurfaceGui")
+        sg.Face = face
+        sg.LightInfluence = 0
+        sg.CanvasSize = Vector2.new(800, 80)
+        local t = Instance.new("TextLabel")
+        t.Size = UDim2.fromScale(1, 1)
+        t.BackgroundTransparency = 1
+        t.Text = text
+        t.TextColor3 = color
+        t.Font = Enum.Font.GothamBlack
+        t.TextScaled = true
+        t.Parent = sg
+        sg.Parent = sign
+    end
+    gate.Parent = stripFolder
+end
+
+-- What to move: the vehicle you're in, or just your character if you're on foot.
+local function currentRide()
+    local char = lp.Character
+    local root = char and char:FindFirstChild("HumanoidRootPart")
+    local seat, how = getSeat()
+    if seat then
+        local vehicle = getVehicle(seat)
+        return vehicle, (seat.AssemblyRootPart or seat), seat, how
+    end
+    if char and root then return char, root, nil, "on foot" end
+    return nil
+end
+
+local function moveBy(target, ref, offset)
+    if target:IsA("Model") then target:PivotTo(target:GetPivot() + offset)
+    else target.CFrame = target.CFrame + offset end
+    -- If your character isn't physically attached to the vehicle, bring it along too.
+    local char = lp.Character
+    local root = char and char:FindFirstChild("HumanoidRootPart")
+    if root and char ~= target and not root:IsDescendantOf(target)
+       and root.AssemblyRootPart ~= ref.AssemblyRootPart then
+        char:PivotTo(char:GetPivot() + offset)
+    end
+end
+
+local function setAllVelocity(target, fn)
+    for _, r in ipairs(getAssemblies(target)) do
+        pcall(function()
+            r.AssemblyLinearVelocity = fn(r.AssemblyLinearVelocity)
+            r.AssemblyAngularVelocity = Vector3.zero
+        end)
+    end
+end
+
+local function stopStrip(goBack)
+    if stripConn then stripConn:Disconnect() stripConn = nil end
+    if goBack and stripSaved and stripSaved.target.Parent then
+        setAllVelocity(stripSaved.target, function() return Vector3.zero end)
+        local ok = pcall(function() stripSaved.target:PivotTo(stripSaved.pivot) end)
+        local char = lp.Character
+        if ok and char and stripSaved.charPivot and char ~= stripSaved.target
+           and not char:IsDescendantOf(stripSaved.target) then
+            pcall(function() char:PivotTo(stripSaved.charPivot) end)
+        end
+    end
+    stripSaved = nil
+    if stripFolder then stripFolder:Destroy() stripFolder = nil end
+    if hud then hud:Destroy() hud = nil hudLabel = nil end
+end
+
+local function startStrip(length)
+    stopStrip(false)
+    local target, ref, seat, how = currentRide()
+    if not target then notify("DRAGSTRIP", "No character to send") return end
+    if seat and not simulatedByMe(ref) then
+        notify("DRAGSTRIP", "The server controls this vehicle, so it can't be moved to the strip")
+        return
+    end
+    strip.length = math.max(2000, math.floor((length or strip.length) / strip.segLen) * strip.segLen)
+
+    -- Place the tunnel under the map: its roof sits `gap` below the lowest part, but the
+    -- floor must stay above the height where Roblox deletes fallen parts.
+    local W, H, T = strip.width, strip.height, strip.thick
+    local minY, center, hasTerrain = mapBounds()
+    local fphd = workspace.FallenPartsDestroyHeight
+    local wantY = minY - strip.gap - H - T
+    local lowestY = fphd + T + 40
+    local tight = false
+    if wantY < lowestY then
+        wantY = lowestY
+        tight = (wantY + H + T) > minY
+    end
+    strip.base = Vector3.new(center.X, wantY, center.Z - strip.length / 2)
+
+    stripFolder = Instance.new("Folder")
+    stripFolder.Name = "Dragstrip"
+    stripFolder.Parent = workspace
+    -- One extra segment past each end so you never see the void while being looped.
+    for i = -1, strip.length / strip.segLen do buildSegment(i) end
+    buildGate(strip.base.Z + 30, Color3.fromRGB(60, 255, 120), "START")
+    buildGate(strip.base.Z + strip.length - 30, Color3.fromRGB(255, 60, 60), "FINISH")
+
+    local char = lp.Character
+    stripSaved = { target = target, pivot = target:GetPivot(), charPivot = char and char:GetPivot() }
+
+    -- Turn the ride to face down the tunnel (+Z) and drop it on the floor past START.
+    local f = (seat and forwardOf(seat, how, target)) or ref.CFrame.LookVector
+    local yawNow = math.atan2(-f.X, -f.Z)
+    local turn = CFrame.Angles(0, math.pi - yawNow, 0)
+    local pivot = target:GetPivot()
+    local dest = strip.base + Vector3.new(0, 0, 80)
+    setAllVelocity(target, function() return Vector3.zero end)
+    target:PivotTo(CFrame.new(dest) * turn * pivot.Rotation)
+    local bbCF, bbSize
+    if target:IsA("Model") then bbCF, bbSize = target:GetBoundingBox()
+    else bbCF, bbSize = target.CFrame, target.Size end
+    local lift = (strip.base.Y + 1.5) - (bbCF.Position.Y - bbSize.Y / 2)
+    moveBy(target, ref, Vector3.new(0, lift, 0) + (dest - Vector3.new(bbCF.Position.X, dest.Y, bbCF.Position.Z)) * Vector3.new(1, 0, 1))
+
+    topSpeed, distance, lastAlong, laps = 0, 0, nil, 0
+
+    -- speed readout
+    hud = Instance.new("ScreenGui")
+    hud.Name = "DragstripHUD"
+    hud.ResetOnSpawn = false
+    pcall(function() hud.Parent = (gethui and gethui()) or game:GetService("CoreGui") end)
+    hudLabel = Instance.new("TextLabel")
+    hudLabel.Size = UDim2.new(0, 600, 0, 44)
+    hudLabel.Position = UDim2.new(0.5, -300, 1, -150)
+    hudLabel.BackgroundColor3 = Color3.fromRGB(15, 15, 18)
+    hudLabel.BackgroundTransparency = 0.25
+    hudLabel.TextColor3 = Color3.fromRGB(255, 255, 255)
+    hudLabel.Font = Enum.Font.GothamBold
+    hudLabel.TextSize = 20
+    hudLabel.Parent = hud
+    Instance.new("UICorner", hudLabel).CornerRadius = UDim.new(0, 8)
+
+    stripConn = RunService.Heartbeat:Connect(function()
+        if not ref.Parent or not target.Parent then stopStrip(false) return end
+        local b, len = strip.base, strip.length
+        local pos = ref.Position
+        local along = pos.Z - b.Z
+
+        -- distance travelled + speed readout
+        if lastAlong then distance = distance + math.abs(along - lastAlong) end
+        lastAlong = along
+        local speed = ref.AssemblyLinearVelocity.Magnitude
+        if speed > topSpeed then topSpeed = speed end
+        hudLabel.Text = ("DRAGSTRIP   %d mph  (%d studs/s)   TOP %d mph   %.2f mi   LAP %d")
+            :format(speed * 0.6818, speed, topSpeed * 0.6818, distance / 5280, laps + 1)
+
+        -- past FINISH: back to START with the same speed (and the reverse)
+        if along > len or along < 0 then
+            local shift = Vector3.new(0, 0, (along > len) and -len or len)
+            if along > len then laps = laps + 1 end
+            moveBy(target, ref, shift)
+            lastAlong = lastAlong + shift.Z
+            return
+        end
+
+        -- can't fall off: anything outside the tunnel goes back to the middle, forward speed kept
+        if math.abs(pos.X - b.X) > W / 2 + 3 or pos.Y < b.Y - 6 or pos.Y > b.Y + H + 6 then
+            moveBy(target, ref, Vector3.new(b.X - pos.X, (b.Y + 6) - pos.Y, 0))
+            setAllVelocity(target, function(v) return Vector3.new(0, 0, v.Z) end)
+        end
+    end)
+
+    local msg = ("Strip is %d studs (%.1f mi), %d studs below the map. Floor it. undragstrip to go back.")
+        :format(strip.length, strip.length / 5280, math.max(0, math.floor(minY - (strip.base.Y + H + T))))
+    if tight then
+        msg = "This map goes almost down to the kill height, so the strip may clip through the bottom of the map. " .. msg
+    elseif hasTerrain then
+        msg = msg .. " (Map has terrain; if you see ground in the tunnel, it goes deeper than expected.)"
+    end
+    notify("DRAGSTRIP", msg)
+end
+
+return {
+    PluginName = "NYEOOM",
+    PluginDescription = "Instant velocity for the vehicle you're sitting in",
+    Commands = {
+        nyoom = {
+            ListName = "nyoom / vboost [speed]",
+            Description = "Instantly adds speed to whatever you're sitting in, in the direction your character faces",
+            Aliases = { "vboost" },
+            Function = function(args, speaker)
+                warned = false
+                push(tonumber(args[1]) or cfg.burst)
+            end,
+        },
+        nyoomkey = {
+            ListName = "nyoomkey [key] [speed]",
+            Description = "Binds a key (default B): tap for a burst, hold to keep accelerating",
+            Aliases = {},
+            Function = function(args, speaker)
+                if args[1] then
+                    local ok, k = pcall(function() return Enum.KeyCode[args[1]:upper():sub(1, 1) .. args[1]:sub(2)] end)
+                    if not ok or not k then
+                        ok, k = pcall(function() return Enum.KeyCode[args[1]] end)
+                    end
+                    if ok and k then cfg.key = k else
+                        notify("NYEOOM", "Unknown key '" .. tostring(args[1]) .. "', keeping " .. cfg.key.Name)
+                    end
+                end
+                cfg.burst = tonumber(args[2]) or cfg.burst
+                bind()
+                notify("NYEOOM", ("Tap %s for +%d, hold to keep accelerating"):format(cfg.key.Name, cfg.burst))
+            end,
+        },
+        unnyoomkey = {
+            ListName = "unnyoomkey",
+            Description = "Removes the NYEOOM key",
+            Aliases = {},
+            Function = function(args, speaker)
+                unbind()
+                notify("NYEOOM", "Key removed")
+            end,
+        },
+        dragstrip = {
+            ListName = "dragstrip [length]",
+            Description = "Sends you and your car to a walled tunnel under the map; reaching the end loops you to the start (undragstrip to return)",
+            Aliases = {},
+            Function = function(args, speaker) startStrip(tonumber(args[1])) end,
+        },
+        undragstrip = {
+            ListName = "undragstrip",
+            Description = "Leaves the dragstrip and puts you back where you were",
+            Aliases = {},
+            Function = function(args, speaker)
+                local best = topSpeed
+                stopStrip(true)
+                notify("DRAGSTRIP", ("Back. Top speed: %d mph (%d studs/s)"):format(best * 0.6818, best))
+            end,
+        },
+        nyoomwhat = {
+            ListName = "nyoomwhat",
+            Description = "Shows what NYEOOM thinks you're riding (details in F9)",
+            Aliases = {},
+            Function = function(args, speaker)
+                local char = lp.Character
+                local hum = char and char:FindFirstChildOfClass("Humanoid")
+                local cam = workspace.CurrentCamera
+                print("[NYEOOM] SeatPart:", hum and hum.SeatPart and hum.SeatPart:GetFullName() or "none")
+                print("[NYEOOM] Character is in:", char and char.Parent and char.Parent:GetFullName() or "?")
+                print("[NYEOOM] Camera follows:", cam and cam.CameraSubject and cam.CameraSubject:GetFullName() or "none")
+                local seat, how = getSeat()
+                if not seat then
+                    print("[NYEOOM] Found: nothing")
+                    notify("NYEOOM", "Found nothing to boost. Details in F9.")
+                    return
+                end
+                local vehicle = getVehicle(seat)
+                local roots = getAssemblies(vehicle)
+                local mine = simulatedByMe(seat.AssemblyRootPart or seat)
+                print("[NYEOOM] Found via:", how, "| part:", seat:GetFullName())
+                print("[NYEOOM] Vehicle:", vehicle:GetFullName(), "| moving pieces:", #roots, "| you control it:", mine)
+                notify("NYEOOM", ("Found %s (%s). %d moving pieces. You control it: %s")
+                    :format(vehicle.Name, how, #roots, mine and "yes" or "NO, boosts won't replicate"))
+            end,
+        },
+        nyoomstop = {
+            ListName = "nyoomstop / vstop",
+            Description = "Instantly stops the vehicle you're sitting in",
+            Aliases = { "vstop" },
+            Function = function(args, speaker) stopVehicle() end,
+        },
+    },
+}
