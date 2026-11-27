@@ -37,8 +37,10 @@ local cfg = {
     moveThreshold = 6, -- below this speed you hover in place
     slideSpeed = 40,   -- below this speed you slide upright with arms down; above it you fly
     slideLean = 15,    -- degrees you lean (forward/back/sideways) at full slide speed
+    flyLean = 10,      -- degrees of extra roll toward A/D during fast flight
 }
 local mode = "hover"  -- "hover", "slide" or "fly"
+local flyLean = 0     -- smoothed A/D lean during fast flight (-1 left .. 1 right)
 
 local flying = false
 local conns = {}
@@ -228,7 +230,7 @@ local function startFlying(choice)
     antiGrav.ApplyAtCenterOfMass = true
     antiGrav.Force = Vector3.new(0, root.AssemblyMass * workspace.Gravity, 0)
     antiGrav.Parent = root
-    lastDir, bank, mode = nil, 0, "hover"
+    lastDir, bank, mode, flyLean = nil, 0, "hover", 0
 
     headFirst = false
     -- load the animations in the background so takeoff isn't delayed
@@ -308,13 +310,20 @@ local function startFlying(choice)
         if mode == "fly" then
             local dir = v.Unit
             local up = (math.abs(dir.Y) > 0.99) and workspace.CurrentCamera.CFrame.LookVector or Vector3.yAxis
+            local aim = CFrame.lookAt(pos, pos + dir, up)
+            -- slight extra lean toward A/D (relative to the way you're flying), eased in/out
+            local side = math.clamp(input:Dot(aim.RightVector), -1, 1)   -- + right (D), - left (A)
+            flyLean = flyLean + (side - flyLean) * math.min(1, dt * 5)
+            local lean = flyLean * math.rad(cfg.flyLean)
             if headFirst then
-                -- plain fallback animation: tilt the whole body head-first, face down
-                goal = CFrame.lookAt(pos, pos + dir, up) * CFrame.Angles(-math.pi / 2, 0, 0) * CFrame.Angles(0, bank, 0)
+                -- plain fallback animation: tilt the whole body head-first, face down;
+                -- rolling about the body's long axis (local Y): + rolls toward the right
+                goal = aim * CFrame.Angles(-math.pi / 2, 0, 0) * CFrame.Angles(0, bank + lean, 0)
             else
-                -- flying-pose animation (lays the body flat itself): just aim the character
-                -- along the flight path, pitching up/down with it, and roll into turns
-                goal = CFrame.lookAt(pos, pos + dir, up) * CFrame.Angles(0, 0, bank)
+                -- flying-pose animation (lays the body flat itself): aim the character along
+                -- the flight path and roll about the forward axis (local Z): - rolls right.
+                -- bank is + for right turns, so it's negated to lean INTO the turn.
+                goal = aim * CFrame.Angles(0, 0, -bank - lean)
             end
             if hoverTrack and hoverTrack.IsPlaying then hoverTrack:Stop(0.25) end
             if track and not track.IsPlaying then track:Play(0.25) end
