@@ -48,6 +48,7 @@ local mode = "hover"  -- "hover", "slide" or "fly"
 local flyLean = 0     -- smoothed A/D lean during fast flight (-1 left .. 1 right)
 local braking = false -- true while slowing down after fast flight (leans you back)
 local baseFov = nil   -- your camera FOV before flying, restored when you land
+local pendingFov = nil -- FOV still being eased back to after landing (reused if you take off again)
 
 local flying = false
 local conns = {}
@@ -207,14 +208,18 @@ local function stopFlying()
     if baseFov then
         local cam, fov = workspace.CurrentCamera, baseFov
         baseFov = nil
+        pendingFov = fov
         -- ease the FOV back instead of snapping
         task.spawn(function()
             for _ = 1, 20 do
-                if baseFov then return end   -- started flying again
+                if baseFov then return end   -- took off again; it keeps the real base FOV
                 cam.FieldOfView = cam.FieldOfView + (fov - cam.FieldOfView) * 0.3
                 RunService.RenderStepped:Wait()
             end
-            if not baseFov then cam.FieldOfView = fov end
+            if not baseFov then
+                cam.FieldOfView = fov
+                pendingFov = nil
+            end
         end)
     end
     if antiGrav then antiGrav:Destroy() antiGrav = nil end
@@ -283,7 +288,9 @@ local function startFlying(choice)
     conns[#conns + 1] = lp.CharacterRemoving:Connect(function() stopFlying() end)
 
     -- speed FOV: widen the camera with speed above cruise, up to +fovBoost at full boost
-    baseFov = workspace.CurrentCamera.FieldOfView
+    -- your real FOV: if we were still easing back from a previous flight, use that target
+    baseFov = pendingFov or workspace.CurrentCamera.FieldOfView
+    pendingFov = nil
     conns[#conns + 1] = RunService.RenderStepped:Connect(function(dt)
         if not baseFov or cfg.fovBoost <= 0 then return end
         local cam = workspace.CurrentCamera
