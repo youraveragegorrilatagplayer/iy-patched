@@ -1,9 +1,11 @@
 -- Viltrumite Flight: fly head-first, body horizontal and pointed where you're going,
 -- banking into turns, with a flying animation. Hover upright when you stop.
 --
---   viltrumite [animId | slot]   start flying (alias vilfly). Default animation: 113723687671765.
---                             A slot name (swim, fall, idle, walk, run, jump, climb) uses that
---                             animation from your equipped animation pack instead.
+--   viltrumite [slot] [id]    start flying (alias vilfly), in any order.
+--                             Default: the "Viltrumite" animation pack (bundle 113723687671765):
+--                             its run animation while flying, its idle while hovering.
+--                             slot = run, walk, swim, fall, idle, jump or climb. id can be an
+--                             animation ID, a catalog animation asset, or a pack (bundle) ID.
 --   unviltrumite / unvilfly   stop flying
 --   vilspeed [speed] [boost]  cruise speed (default 80) and boost multiplier (default 4)
 --
@@ -18,7 +20,6 @@ local RunService = game:GetService("RunService")
 local UserInputService = game:GetService("UserInputService")
 local lp = Players.LocalPlayer
 
-local DEFAULT_ANIM = "113723687671765"
 local cfg = {
     speed = 80,
     boost = 4,
@@ -31,9 +32,10 @@ local cfg = {
 
 local flying = false
 local conns = {}
-local track, attach, antiGrav
+local track, hoverTrack, attach, antiGrav
 local lastDir, bank = nil, 0
 local animSource = "none"
+local headFirst = false   -- true only when using the plain Roblox fallback animation
 
 local function disconnectAll()
     for _, c in ipairs(conns) do c:Disconnect() end
@@ -78,25 +80,89 @@ local function packAnim(char, slot)
     return anim and anim.AnimationId
 end
 
-local SLOTS = { swim = true, fall = true, idle = true, walk = true, run = true, jump = true, climb = true, swimidle = true }
+local SLOTS = { swim = true, fall = true, idle = true, walk = true, run = true, jump = true, climb = true }
 
-local function loadFlightAnim(char, hum, choice)
+-- The "Viltrumite" animation pack (bundle 113723687671765 by 55Epaa): catalog asset per slot.
+local VILTRUMITE_PACK = {
+    idle = 75641026799451, walk = 106987123511072, run = 82398394563415, jump = 134140909114564,
+    fall = 93363225480628, climb = 125663362682162, swim = 83574442579349,
+}
+
+-- A catalog animation asset is a container: the playable Animation(s) are inside it.
+-- Unpack it with the executor's game:GetObjects and return the animation IDs, preferring
+-- one named after the slot (e.g. "Swim" over "SwimIdle").
+local function animationsInside(assetId, slot)
+    local found, preferred = {}, {}
+    local ok, objs = pcall(function() return game:GetObjects("rbxassetid://" .. tostring(assetId)) end)
+    if not ok or type(objs) ~= "table" then return found end
+    for _, o in ipairs(objs) do
+        local list = o:GetDescendants()
+        table.insert(list, 1, o)
+        for _, d in ipairs(list) do
+            if d:IsA("Animation") and d.AnimationId ~= "" then
+                local n, pn = d.Name:lower(), (d.Parent and d.Parent.Name:lower()) or ""
+                if slot and (n == slot or pn == slot) and not n:find("idle") then
+                    preferred[#preferred + 1] = d.AnimationId
+                else
+                    found[#found + 1] = d.AnimationId
+                end
+            end
+        end
+    end
+    for i = #preferred, 1, -1 do table.insert(found, 1, preferred[i]) end
+    return found
+end
+
+-- If an ID is a bundle (animation pack), find the catalog asset for the given slot in it.
+local function bundleSlotAsset(bundleId, slot)
+    local ok, info = pcall(function()
+        return game:GetService("AssetService"):GetBundleDetailsAsync(tonumber(bundleId))
+    end)
+    if not ok or type(info) ~= "table" or not info.Items then return nil end
+    for _, item in ipairs(info.Items) do
+        if item.Type == "Asset" and tostring(item.Name):lower():find(slot) then return item.Id end
+    end
+    return nil
+end
+
+-- choice = { slot = "run", id = optional number/string }
+-- Returns track, description, headFirst. headFirst is true only for the plain Roblox
+-- fallback: pack animations (like Viltrumite's walk/run) already lay the body flat
+-- themselves, so for those we only aim the character, we don't tilt it as well.
+-- With noFallback, only the requested source is tried (used for the hover/idle pose).
+local function loadFlightAnim(char, hum, choice, noFallback)
     local animator = hum:FindFirstChildOfClass("Animator")
     if not animator then return nil, "no Animator" end
-    local attempts = {}
-    if choice and SLOTS[choice:lower()] then
-        attempts[#attempts + 1] = { packAnim(char, choice:lower()), "your pack's " .. choice:lower() .. " animation" }
+    local slot = choice.slot or "run"
+    local attempts = {}   -- { animationId, description }
+    local function add(id, desc) if id then attempts[#attempts + 1] = { id, desc } end end
+
+    if choice.id then
+        add(choice.id, "animation " .. tostring(choice.id))
+        for _, a in ipairs(animationsInside(choice.id, slot)) do add(a, "asset " .. tostring(choice.id)) end
+        local asset = bundleSlotAsset(choice.id, slot)
+        if asset then
+            for _, a in ipairs(animationsInside(asset, slot)) do add(a, ("bundle %s's %s"):format(tostring(choice.id), slot)) end
+        end
     else
-        attempts[#attempts + 1] = { choice or DEFAULT_ANIM, "animation " .. tostring(choice or DEFAULT_ANIM) }
+        local asset = VILTRUMITE_PACK[slot]
+        if asset then
+            for _, a in ipairs(animationsInside(asset, slot)) do add(a, "Viltrumite pack " .. slot) end
+        end
     end
-    attempts[#attempts + 1] = { packAnim(char, "swim"), "your pack's swim animation (fallback)" }
-    -- Roblox's own default swim animations (R15 / R6)
-    attempts[#attempts + 1] = { (hum.RigType == Enum.HumanoidRigType.R15) and "507784897" or "180426354", "Roblox default swim (fallback)" }
+    local robloxDefault = (hum.RigType == Enum.HumanoidRigType.R15) and "507784897" or "180426354"
+    if not noFallback then
+        add(packAnim(char, slot), "your equipped pack's " .. slot .. " (fallback)")
+        add(packAnim(char, "swim"), "your equipped pack's swim (fallback)")
+        -- Roblox's own default swim animations (R15 / R6)
+        add(robloxDefault, "Roblox default swim (fallback)")
+    end
+
     for _, a in ipairs(attempts) do
         local t = tryLoad(animator, a[1])
-        if t then return t, a[2] end
+        if t then return t, a[2], a[1] == robloxDefault end
     end
-    return nil, "no animation could be loaded"
+    return nil, "no animation could be loaded", true
 end
 
 local function moveInput()
@@ -118,6 +184,7 @@ local function stopFlying()
     flying = false
     disconnectAll()
     if track then pcall(function() track:Stop(0.2) end) track = nil end
+    if hoverTrack then pcall(function() hoverTrack:Stop(0.2) end) hoverTrack = nil end
     if antiGrav then antiGrav:Destroy() antiGrav = nil end
     if attach then attach:Destroy() attach = nil end
     local _, hum, root = parts()
@@ -153,19 +220,31 @@ local function startFlying(choice)
     antiGrav.Parent = root
     lastDir, bank = nil, 0
 
-    -- load the animation in the background so takeoff isn't delayed
+    headFirst = false
+    -- load the animations in the background so takeoff isn't delayed
     task.spawn(function()
-        local t, source = loadFlightAnim(char, hum, choice)
+        local t, source, plain = loadFlightAnim(char, hum, choice)
         animSource = source
         if not flying or lp.Character ~= char then if t then t:Destroy() end return end
+        headFirst = plain
         if t then
             track = t
             track.Priority = Enum.AnimationPriority.Action4
             track.Looped = true
-            track:Play(0.2)
             notify("Viltrumite Flight", "Flying. Animation: " .. source)
         else
             notify("Viltrumite Flight", "Flying, but " .. source)
+        end
+        -- hover pose: the same pack's idle, if there is one (no generic fallback)
+        if not plain then
+            local h = loadFlightAnim(char, hum, { slot = "idle", id = choice.id }, true)
+            if h and flying and lp.Character == char then
+                hoverTrack = h
+                hoverTrack.Priority = Enum.AnimationPriority.Action4
+                hoverTrack.Looped = true
+            elseif h then
+                h:Destroy()
+            end
         end
     end)
 
@@ -194,9 +273,16 @@ local function startFlying(choice)
             end
             lastDir = dir
             local up = (math.abs(dir.Y) > 0.99) and workspace.CurrentCamera.CFrame.LookVector or Vector3.yAxis
-            -- lookAt(dir) then pitch -90: the body's long axis points along dir, face down
-            goal = CFrame.lookAt(pos, pos + dir, up) * CFrame.Angles(-math.pi / 2, 0, 0) * CFrame.Angles(0, bank, 0)
-            if track and not track.IsPlaying then track:Play(0.2) end
+            if headFirst then
+                -- plain fallback animation: tilt the whole body head-first, face down
+                goal = CFrame.lookAt(pos, pos + dir, up) * CFrame.Angles(-math.pi / 2, 0, 0) * CFrame.Angles(0, bank, 0)
+            else
+                -- flying-pose animation (lays the body flat itself): just aim the character
+                -- along the flight path, pitching up/down with it, and roll into turns
+                goal = CFrame.lookAt(pos, pos + dir, up) * CFrame.Angles(0, 0, bank)
+            end
+            if hoverTrack and hoverTrack.IsPlaying then hoverTrack:Stop(0.25) end
+            if track and not track.IsPlaying then track:Play(0.25) end
         else
             lastDir, bank = nil, 0
             local look = workspace.CurrentCamera.CFrame.LookVector
@@ -204,6 +290,7 @@ local function startFlying(choice)
             if flat.Magnitude < 0.01 then flat = Vector3.new(0, 0, -1) end
             goal = CFrame.lookAt(pos, pos + flat.Unit)
             if track and track.IsPlaying then track:Stop(0.3) end
+            if hoverTrack and not hoverTrack.IsPlaying then hoverTrack:Play(0.3) end
         end
         -- turn smoothly toward the goal orientation, keeping the current position exactly
         local rot = root.CFrame.Rotation:Lerp(goal.Rotation, math.min(1, dt * cfg.turn))
@@ -216,11 +303,17 @@ return {
     PluginDescription = "Fly head-first with a flying animation, banking into turns",
     Commands = {
         viltrumite = {
-            ListName = "viltrumite / vilfly [animId | slot]",
-            Description = "Fly: WASD (camera-relative), Space up, Ctrl down, Shift boost. Body points where you fly. Default anim 113723687671765.",
+            ListName = "viltrumite / vilfly [slot] [id]",
+            Description = "Fly: WASD (camera-relative), Space up, Ctrl down, Shift boost. Uses the Viltrumite pack's run (flying) and idle (hover) by default; slot = run/walk/swim/...; id = anim, asset or bundle.",
             Aliases = { "vilfly" },
             Function = function(args, speaker)
-                startFlying(args[1])
+                -- any order: a number is an animation/asset/bundle ID, a word is a slot
+                local choice = {}
+                for _, a in ipairs(args) do
+                    if tonumber(a) then choice.id = a
+                    elseif SLOTS[a:lower()] then choice.slot = a:lower() end
+                end
+                startFlying(choice)
             end,
         },
         unviltrumite = {
