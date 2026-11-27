@@ -3,9 +3,11 @@
 -- you're in space. Press G to drop: gravity comes back and you tumble down until a body
 -- part actually touches the ground, then you get back on your feet.
 --
---   sd [rise] [spin]   turn it on (default: rise 4 studs, spin 3)
---   unsd               turn it off
---   G (while floating) drop back down
+--   sd [rise] [spin] [axes]   turn it on (default: rise 4 studs, spin 3, 3 axes)
+--                             axes 3 = flips, rolls and flat spins; 2 = flips and rolls only
+--   unsd                      turn it off
+--   WASD (while drifting)     push yourself around, relative to the camera
+--   G (while floating)        drop back down
 --
 -- Your own character's physics replicate, so other players see you float and tumble.
 local Players = game:GetService("Players")
@@ -15,7 +17,10 @@ local lp = Players.LocalPlayer
 
 local cfg = {
     rise = 4,             -- studs to float up after leaving the ground
-    spin = 3,             -- max tumble speed (radians/s per axis)
+    spin = 3,             -- tumble speed (radians/s per axis)
+    axes = 3,             -- 3 = flips, rolls and flat spins; 2 = flips and rolls only
+    thrust = 40,          -- WASD acceleration while drifting (studs/s per second)
+    maxSpeed = 30,        -- WASD can't push you faster than this sideways
     dropKey = Enum.KeyCode.G,
     coastDamping = 0.995, -- per frame; sideways momentum slowly dies out while hovering
     cooldown = 0.4,       -- seconds after landing before it can trigger again
@@ -91,8 +96,42 @@ local function startDrift()
     hum.PlatformStand = true          -- limp: the Humanoid stops holding you upright
     hoverY = root.Position.Y + cfg.rise
     setZeroG(true, root)
-    local function r() return (math.random() * 2 - 1) * cfg.spin end
-    root.AssemblyAngularVelocity = root.AssemblyAngularVelocity + Vector3.new(r(), r(), r())
+    -- every active axis gets a real spin (between 60% and 100% of cfg.spin, random direction)
+    -- so none of them look stuck; with 2 axes there's no flat (Y-axis) spinning
+    local function r()
+        local s = cfg.spin * (0.6 + 0.4 * math.random())
+        return (math.random() < 0.5) and -s or s
+    end
+    root.AssemblyAngularVelocity = Vector3.new(r(), (cfg.axes >= 3) and r() or 0, r())
+end
+
+-- WASD relative to the camera, flattened to the ground plane
+local function moveInput()
+    if UserInputService:GetFocusedTextBox() then return Vector3.zero end
+    local look = workspace.CurrentCamera.CFrame.LookVector
+    local f = Vector3.new(look.X, 0, look.Z)
+    if f.Magnitude < 0.01 then return Vector3.zero end
+    f = f.Unit
+    local right = Vector3.new(-f.Z, 0, f.X)
+    local d = Vector3.zero
+    if UserInputService:IsKeyDown(Enum.KeyCode.W) then d = d + f end
+    if UserInputService:IsKeyDown(Enum.KeyCode.S) then d = d - f end
+    if UserInputService:IsKeyDown(Enum.KeyCode.D) then d = d + right end
+    if UserInputService:IsKeyDown(Enum.KeyCode.A) then d = d - right end
+    return d.Magnitude > 0 and d.Unit or d
+end
+
+-- New sideways velocity: WASD pushes you, otherwise you coast (optionally slowing down).
+local function steer(v, dt, damping)
+    local h = Vector3.new(v.X, 0, v.Z)
+    local input = moveInput()
+    if input.Magnitude > 0 then
+        h = h + input * cfg.thrust * dt
+        if h.Magnitude > cfg.maxSpeed then h = h.Unit * cfg.maxSpeed end
+    elseif damping then
+        h = h * damping
+    end
+    return h
 end
 
 local function drop()
@@ -150,18 +189,23 @@ local function bindCharacter(char)
         end
     end)
 
-    charConns[#charConns + 1] = RunService.Heartbeat:Connect(function()
+    charConns[#charConns + 1] = RunService.Heartbeat:Connect(function(dt)
         if not enabled or not phase then return end
         if phase == "hover" then
             if antiGrav then
                 antiGrav.Force = Vector3.new(0, root.AssemblyMass * workspace.Gravity, 0)
             end
-            -- ease up to the hover height, then stay there; sideways drift slowly dies out
+            -- ease up to the hover height and stay there; WASD steers, otherwise you coast to a stop
             local v = root.AssemblyLinearVelocity
             local dy = hoverY - root.Position.Y
             local vy = math.clamp(dy * 3, -12, 12)
-            root.AssemblyLinearVelocity = Vector3.new(v.X * cfg.coastDamping, vy, v.Z * cfg.coastDamping)
+            local h = steer(v, dt, cfg.coastDamping)
+            root.AssemblyLinearVelocity = Vector3.new(h.X, vy, h.Z)
         elseif phase == "drop" then
+            -- WASD steers on the way down too (no slowdown); gravity handles the fall
+            local v = root.AssemblyLinearVelocity
+            local h = steer(v, dt, nil)
+            root.AssemblyLinearVelocity = Vector3.new(h.X, v.Y, h.Z)
             -- end exactly when a body part touches the ground
             if touchingGround(char) then endDrift(true) end
         end
@@ -190,15 +234,17 @@ return {
     PluginDescription = "Leave the ground without jumping and you float up and hover, tumbling in zero gravity; G to drop",
     Commands = {
         spacedrift = {
-            ListName = "spacedrift / sd [rise] [spin]",
-            Description = "The moment you leave the ground (not jumping) you float up and hover tumbling in zero-g. G drops you; you land on your feet.",
+            ListName = "spacedrift / sd [rise] [spin] [axes]",
+            Description = "The moment you leave the ground (not jumping) you float up and hover tumbling in zero-g (2 or 3 spin axes). WASD steers, G drops you.",
             Aliases = { "sd" },
             Function = function(args, speaker)
                 cfg.rise = tonumber(args[1]) or cfg.rise
                 cfg.spin = tonumber(args[2]) or cfg.spin
+                local axes = tonumber(args[3])
+                if axes then cfg.axes = (axes <= 2) and 2 or 3 end
                 enable()
-                notify("Space Drift", ("On: float up %s studs, spin %s. Press %s to drop.")
-                    :format(tostring(cfg.rise), tostring(cfg.spin), cfg.dropKey.Name))
+                notify("Space Drift", ("On: float up %s studs, spin %s on %d axes. WASD steers, %s drops.")
+                    :format(tostring(cfg.rise), tostring(cfg.spin), cfg.axes, cfg.dropKey.Name))
             end,
         },
         unspacedrift = {

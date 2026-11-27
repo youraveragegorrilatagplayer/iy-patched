@@ -46,7 +46,7 @@ you), so the motion replicates. Parts they *create* are client-only.
 | `nyoom.iy` | `nyoom [speed]`, `nyoomkey [key] [speed]`, `unnyoomkey`, `nyoomstop`, `nyoomwhat`, `dragstrip [length]`, `undragstrip` | Instant velocity for whatever you're riding (finds cars with or without seats). `dragstrip` builds a walled tunnel under the map that loops you back to the start, with a speed HUD |
 | `forcefield.iy` | `ff [radius] [strength]`, `unff`, `ffbubble` | Shoves loose objects away when they get close |
 | `buildwall.iy` | `bw [height] [thickness]`, `unbw`, `undowall`, `clearwalls`, `wallpush [strength]` | Draw walls on the ground F3X-style (client-only, but solid for you and anything you simulate) |
-| `spacedrift.iy` | `sd [rise] [spin]`, `unsd`, `G` to drop | The moment you leave the ground without jumping (or trip), you go limp, float up a few studs and hover tumbling in zero-g. `G` drops you; the drift ends exactly when a body part touches the ground |
+| `spacedrift.iy` | `sd [rise] [spin] [axes]`, `unsd`, `WASD` to steer, `G` to drop | The moment you leave the ground without jumping (or trip), you go limp, float up a few studs and hover tumbling in zero-g on 2 or 3 axes. WASD pushes you around (camera-relative); `G` drops you; the drift ends exactly when a body part touches the ground |
 | `telekinesis.iy` | `tk [launchspeed]`, `untk` | Click loose parts to float up to 8 in a half circle above your head; click anywhere to fire the oldest one there. `E` fires at the cursor, `X` drops all |
 
 ## Community plugins (`plugins/community`)
