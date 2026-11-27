@@ -304,6 +304,8 @@ local function startFlying(choice)
         -- Braking: dropping out of fast flight leans you back until you're down to cruise speed.
         if prevMode == "fly" and mode ~= "fly" then braking = true end
         if mode == "fly" or speed <= cfg.speed + 3 then braking = false end
+        -- still boosting with A/S/D: that's a fast strafe, not slowing down
+        if boosting and input.Magnitude > 0 then braking = false end
 
         -- Fast flight aims where the camera looks (climbs and dives included).
         local camLook = workspace.CurrentCamera.CFrame.LookVector
