@@ -8,6 +8,10 @@
 --                             animation ID, a catalog animation asset, or a pack (bundle) ID.
 --   unviltrumite / unvilfly   stop flying
 --   vilspeed [speed] [boost]  cruise speed (default 80) and boost multiplier (default 4)
+--   vilslide [speed]          below this speed you slide upright with arms down (idle pose),
+--                             leaning into the glide; above it you go into the flying pose
+--                             (default 40, 0 = always fly). Tip: vilspeed 30 to cruise sliding
+--                             and hold Shift to switch into full flight.
 --
 -- Controls while flying:
 --   W/A/S/D   fly relative to the camera (W goes where the camera looks, up/down included)
@@ -27,8 +31,11 @@ local cfg = {
     turn = 8,         -- how quickly your body turns to face the flight direction
     bankMax = 0.8,    -- max roll into turns (radians)
     bankAmount = 0.35,
-    moveThreshold = 6 -- below this speed you hover upright instead of flying flat
+    moveThreshold = 6, -- below this speed you hover in place
+    slideSpeed = 40,   -- below this speed you slide upright with arms down; above it you fly
+    slideLean = 12,    -- degrees you lean into a slide at full slide speed
 }
+local mode = "hover"  -- "hover", "slide" or "fly"
 
 local flying = false
 local conns = {}
@@ -218,7 +225,7 @@ local function startFlying(choice)
     antiGrav.ApplyAtCenterOfMass = true
     antiGrav.Force = Vector3.new(0, root.AssemblyMass * workspace.Gravity, 0)
     antiGrav.Parent = root
-    lastDir, bank = nil, 0
+    lastDir, bank, mode = nil, 0, "hover"
 
     headFirst = false
     -- load the animations in the background so takeoff isn't delayed
@@ -261,17 +268,35 @@ local function startFlying(choice)
         root.AssemblyLinearVelocity = v
         root.AssemblyAngularVelocity = Vector3.zero
 
-        -- body: head-first along the flight path while moving, upright while hovering
+        -- Three looks, by speed (with a little gap between thresholds so it doesn't flicker):
+        --   hover: upright, arms down (idle), facing where the camera looks
+        --   slide: upright, arms down (idle), gliding along facing your movement, leaning into it
+        --   fly:   full flying pose aimed along the flight path, rolling into turns
         local pos = root.Position
-        local goal
-        if v.Magnitude > cfg.moveThreshold then
+        local speed = v.Magnitude
+        if speed < cfg.moveThreshold then
+            mode = "hover"
+        elseif mode == "fly" then
+            if speed < cfg.slideSpeed - 5 then mode = "slide" end
+        else
+            mode = (speed > cfg.slideSpeed + 5) and "fly" or "slide"
+        end
+
+        -- bank: how fast the heading is swinging left/right (used by slide and fly)
+        if mode ~= "hover" then
             local dir = v.Unit
-            -- bank into turns: how fast the heading is swinging left/right
             if lastDir then
                 local turnRate = lastDir:Cross(dir).Y / math.max(dt, 1e-3)
                 bank = bank + (math.clamp(-turnRate * cfg.bankAmount, -cfg.bankMax, cfg.bankMax) - bank) * math.min(1, dt * 5)
             end
             lastDir = dir
+        else
+            lastDir, bank = nil, 0
+        end
+
+        local goal
+        if mode == "fly" then
+            local dir = v.Unit
             local up = (math.abs(dir.Y) > 0.99) and workspace.CurrentCamera.CFrame.LookVector or Vector3.yAxis
             if headFirst then
                 -- plain fallback animation: tilt the whole body head-first, face down
@@ -284,11 +309,22 @@ local function startFlying(choice)
             if hoverTrack and hoverTrack.IsPlaying then hoverTrack:Stop(0.25) end
             if track and not track.IsPlaying then track:Play(0.25) end
         else
-            lastDir, bank = nil, 0
-            local look = workspace.CurrentCamera.CFrame.LookVector
-            local flat = Vector3.new(look.X, 0, look.Z)
-            if flat.Magnitude < 0.01 then flat = Vector3.new(0, 0, -1) end
-            goal = CFrame.lookAt(pos, pos + flat.Unit)
+            local face
+            local flatV = Vector3.new(v.X, 0, v.Z)
+            if mode == "slide" and flatV.Magnitude > 1 then
+                face = flatV.Unit
+            else
+                local look = workspace.CurrentCamera.CFrame.LookVector
+                face = Vector3.new(look.X, 0, look.Z)
+                if face.Magnitude < 0.01 then face = Vector3.new(0, 0, -1) end
+                face = face.Unit
+            end
+            goal = CFrame.lookAt(pos, pos + face)
+            if mode == "slide" then
+                -- lean a little into the glide (more the faster you go) and bank gently
+                local lean = math.rad(cfg.slideLean) * math.clamp(flatV.Magnitude / cfg.slideSpeed, 0, 1)
+                goal = goal * CFrame.Angles(-lean, 0, bank * 0.5)
+            end
             if track and track.IsPlaying then track:Stop(0.3) end
             if hoverTrack and not hoverTrack.IsPlaying then hoverTrack:Play(0.3) end
         end
@@ -323,6 +359,17 @@ return {
             Function = function(args, speaker)
                 stopFlying()
                 notify("Viltrumite Flight", "Landed")
+            end,
+        },
+        vilslide = {
+            ListName = "vilslide [speed]",
+            Description = "Below this speed you slide upright with arms down instead of flying (default 40, 0 = always fly)",
+            Aliases = {},
+            Function = function(args, speaker)
+                cfg.slideSpeed = math.max(0, tonumber(args[1]) or 40)
+                notify("Viltrumite Flight", cfg.slideSpeed > 0
+                    and ("Slide below %d studs/s, fly above it"):format(cfg.slideSpeed)
+                    or "Sliding off: always flying pose when moving")
             end,
         },
         vilspeed = {
