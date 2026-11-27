@@ -36,7 +36,7 @@ local cfg = {
     bankAmount = 0.35,
     moveThreshold = 6, -- below this speed you hover in place
     slideSpeed = 40,   -- below this speed you slide upright with arms down; above it you fly
-    slideLean = 12,    -- degrees you lean into a slide at full slide speed
+    slideLean = 15,    -- degrees you lean (forward/back/sideways) at full slide speed
 }
 local mode = "hover"  -- "hover", "slide" or "fly"
 
@@ -319,22 +319,19 @@ local function startFlying(choice)
             if hoverTrack and hoverTrack.IsPlaying then hoverTrack:Stop(0.25) end
             if track and not track.IsPlaying then track:Play(0.25) end
         else
-            local face
-            local flatV = Vector3.new(v.X, 0, v.Z)
-            if mode == "slide" and flatV.Magnitude > 1 then
-                face = flatV.Unit
-            else
-                local look = workspace.CurrentCamera.CFrame.LookVector
-                face = Vector3.new(look.X, 0, look.Z)
-                if face.Magnitude < 0.01 then face = Vector3.new(0, 0, -1) end
-                face = face.Unit
-            end
+            -- hover/slide: always face where the camera looks; moving sideways or back
+            -- leans you that way instead of turning you (W leans forward, S back, A/D sideways)
+            local look = workspace.CurrentCamera.CFrame.LookVector
+            local face = Vector3.new(look.X, 0, look.Z)
+            if face.Magnitude < 0.01 then face = Vector3.new(0, 0, -1) end
+            face = face.Unit
+            local right = Vector3.new(-face.Z, 0, face.X)
             goal = CFrame.lookAt(pos, pos + face)
-            if mode == "slide" then
-                -- lean a little into the glide (more the faster you go) and bank gently
-                local lean = math.rad(cfg.slideLean) * math.clamp(flatV.Magnitude / cfg.slideSpeed, 0, 1)
-                goal = goal * CFrame.Angles(-lean, 0, bank * 0.5)
-            end
+            local maxLean = math.rad(cfg.slideLean)
+            local fwd = math.clamp(v:Dot(face) / cfg.slideSpeed, -1, 1)    -- + forward, - back
+            local side = math.clamp(v:Dot(right) / cfg.slideSpeed, -1, 1)  -- + right, - left
+            -- pitch: negative tips the top forward; roll: negative tips the top to the right
+            goal = goal * CFrame.Angles(-fwd * maxLean, 0, -side * maxLean)
             if track and track.IsPlaying then track:Stop(0.3) end
             if hoverTrack and not hoverTrack.IsPlaying then hoverTrack:Play(0.3) end
         end
